@@ -11,10 +11,11 @@ import (
 
 // Event types, mirroring enum php_event_type in bpf/php_tracer.h.
 const (
-	TypeReqStart uint8 = 1
-	TypeReqEnd   uint8 = 2
-	TypeFunc     uint8 = 3
-	TypeQuery    uint8 = 4
+	TypeReqStart  uint8 = 1
+	TypeReqEnd    uint8 = 2
+	TypeFunc      uint8 = 3
+	TypeQuery     uint8 = 4
+	TypeMemcached uint8 = 5
 )
 
 // Query kinds, mirroring enum php_query_kind in bpf/php_tracer.h.
@@ -22,6 +23,21 @@ const (
 	QueryKindQuery   uint8 = 1
 	QueryKindPrepare uint8 = 2
 	QueryKindExecute uint8 = 3
+)
+
+// memcached commands, mirroring enum php_mc_cmd in bpf/php_tracer.h.
+const (
+	MemcachedSet       uint8 = 1
+	MemcachedAdd       uint8 = 2
+	MemcachedReplace   uint8 = 3
+	MemcachedAppend    uint8 = 4
+	MemcachedPrepend   uint8 = 5
+	MemcachedCas       uint8 = 6
+	MemcachedGet       uint8 = 7
+	MemcachedDelete    uint8 = 8
+	MemcachedIncrement uint8 = 9
+	MemcachedDecrement uint8 = 10
+	MemcachedTouch     uint8 = 11
 )
 
 // Header flags, mirroring PHP_EV_F_* in bpf/php_tracer.h.
@@ -37,9 +53,13 @@ const (
 	sizeFuncEvent  = 328
 	sizeReqEvent   = 344
 	sizeQueryEvent = 1112
+	sizeMCEvent    = 352
 
 	// MaxQueryLen is the SQL buffer in a query record, NUL included.
 	MaxQueryLen = 1024
+	// MaxMemcachedKeyLen is the key buffer in a memcached record, NUL
+	// included.
+	MaxMemcachedKeyLen = 256
 )
 
 // Field offsets within a record.
@@ -74,6 +94,15 @@ const (
 	offQueryDepth  = 76
 	offQueryConn   = 80
 	offQueryText   = 88
+
+	offMCCmd      = 64
+	offMCRC       = 66
+	offMCDepth    = 68
+	offMCKeyLen   = 72
+	offMCNKeys    = 76
+	offMCHits     = 80
+	offMCValueLen = 88
+	offMCKey      = 96
 )
 
 // Event is the decoded form of a single ring buffer record. One Go struct
@@ -117,6 +146,21 @@ type Event struct {
 	// QueryLen is the length of the SQL handed to mysqlnd, which exceeds
 	// len(Query) when the kernel had to truncate it.
 	QueryLen uint32
+
+	// TypeMemcached only.
+	MCCommand uint8
+	// MCReturn is the memcached_return_t libmemcached returned.
+	MCReturn uint16
+	// MCKey is the key, the first one of a multi get, possibly cut short;
+	// MCKeyLen is its full length.
+	MCKey    string
+	MCKeyLen uint32
+	// MCKeys is the number of keys requested, MCHits the number of values
+	// a get returned.
+	MCKeys uint32
+	MCHits uint32
+	// MCValueLen is the payload sent, or for a get received, in bytes.
+	MCValueLen uint64
 
 	// Set for request and function events.
 	File string
@@ -186,6 +230,21 @@ func (e *Event) Decode(raw []byte) error {
 		text := raw[offQueryText:sizeQueryEvent]
 		text = text[:min(int(e.QueryLen), MaxQueryLen-1)]
 		e.Query = cstr(text)
+
+	case TypeMemcached:
+		if len(raw) < sizeMCEvent {
+			return fmt.Errorf("short memcached record: %d bytes, want %d", len(raw), sizeMCEvent)
+		}
+		e.MCCommand = raw[offMCCmd]
+		e.MCReturn = binary.LittleEndian.Uint16(raw[offMCRC:])
+		e.Depth = binary.LittleEndian.Uint32(raw[offMCDepth:])
+		e.MCKeyLen = binary.LittleEndian.Uint32(raw[offMCKeyLen:])
+		e.MCKeys = binary.LittleEndian.Uint32(raw[offMCNKeys:])
+		e.MCHits = binary.LittleEndian.Uint32(raw[offMCHits:])
+		e.MCValueLen = binary.LittleEndian.Uint64(raw[offMCValueLen:])
+		key := raw[offMCKey:sizeMCEvent]
+		key = key[:min(int(e.MCKeyLen), MaxMemcachedKeyLen-1)]
+		e.MCKey = cstr(key)
 
 	default:
 		return fmt.Errorf("unknown event type %d", e.Type)

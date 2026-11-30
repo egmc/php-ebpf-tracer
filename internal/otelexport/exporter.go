@@ -268,8 +268,12 @@ func (e *Exporter) Export(r *pipeline.Request) {
 		}
 
 		name, kind, attrs := s.Name(), trace.SpanKindInternal, spanAttributes(s)
-		if s.Query != nil {
+		switch {
+		case s.Query != nil:
 			name, attrs = e.queryNameAndAttributes(s)
+			kind = trace.SpanKindClient
+		case s.Memcached != nil:
+			name, attrs = memcachedNameAndAttributes(s)
 			kind = trace.SpanKindClient
 		}
 
@@ -281,6 +285,9 @@ func (e *Exporter) Export(r *pipeline.Request) {
 		)
 		if s.Query != nil && s.Query.Failed {
 			span.SetStatus(codes.Error, "mysqlnd returned FAIL")
+		}
+		if s.Memcached != nil && memcachedFailed(s.Memcached.Return) {
+			span.SetStatus(codes.Error, "libmemcached returned "+memcachedReturnName(s.Memcached.Return))
 		}
 		ctxByID[s.SpanID] = childCtx
 		span.End(trace.WithTimestamp(e.clock.Time(s.EndNS)))

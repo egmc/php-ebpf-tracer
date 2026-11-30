@@ -4,8 +4,8 @@ package pipeline
 
 import "sort"
 
-// Span is one completed PHP userland function call, or a database query when
-// Query is set.
+// Span is one completed PHP userland function call, a database query when
+// Query is set, or a memcached command when Memcached is set.
 type Span struct {
 	SpanID   uint64
 	ParentID uint64
@@ -20,7 +20,33 @@ type Span struct {
 	// Query is set for a MySQL query; Func, Class, File and Lineno are then
 	// empty.
 	Query *Query
+	// Memcached is set for a memcached command; Func, Class, File and
+	// Lineno are then empty.
+	Memcached *MemcachedCommand
 }
+
+// MemcachedCommand describes a command of the PHP memcached extension, as
+// libmemcached saw it.
+type MemcachedCommand struct {
+	// Command is the operation: get, set, delete...
+	Command string
+	// Key is the key, the first one for a multi get, possibly cut short;
+	// see KeyTruncated.
+	Key          string
+	KeyTruncated bool
+	// Keys is the number of keys requested; Hits, for a get, the number of
+	// values returned.
+	Keys uint32
+	Hits uint32
+	// ValueLength is the payload in bytes: sent for a store, received for
+	// a get. Zero for the other commands.
+	ValueLength uint64
+	// Return is the memcached_return_t libmemcached returned.
+	Return uint16
+}
+
+// Client reports whether the span is a call to a database or cache.
+func (s *Span) Client() bool { return s.Query != nil || s.Memcached != nil }
 
 // Query describes a MySQL query issued through mysqlnd.
 type Query struct {
@@ -212,9 +238,10 @@ func (r *Request) finalize(minSpanNS uint64) int {
 
 	kept := make(map[uint64]bool, len(r.Spans))
 	for i := range r.Spans {
-		// Queries were asked for explicitly and are rarely the noise the
-		// duration filter is for, so they are always kept.
-		kept[r.Spans[i].SpanID] = r.Spans[i].Query != nil || r.Spans[i].DurationNS() >= minSpanNS
+		// Queries and memcached commands were asked for explicitly and are
+		// rarely the noise the duration filter is for, so they are always
+		// kept.
+		kept[r.Spans[i].SpanID] = r.Spans[i].Client() || r.Spans[i].DurationNS() >= minSpanNS
 	}
 
 	// Resolve each span id to the closest ancestor that survives, memoised so

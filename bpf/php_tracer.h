@@ -2,7 +2,7 @@
 /* Copyright (c) 2026 egmc */
 /*
  * Wire format shared between the eBPF program (bpf/php_tracer.bpf.c) and the
- * Go decoder (internal/bpftracer/event.go).
+ * Go decoder (internal/event/event.go).
  *
  * IMPORTANT: every change here must be mirrored in event.go. The layout is
  * little-endian / natural alignment, and is asserted at runtime by comparing
@@ -37,6 +37,7 @@ enum php_event_type {
 	PHP_EV_REQ_END   = 2,
 	PHP_EV_FUNC      = 3,
 	PHP_EV_QUERY     = 4,
+	PHP_EV_MEMCACHED = 5,
 };
 
 /* php_query_event.kind */
@@ -45,6 +46,28 @@ enum php_query_kind {
 	PHP_Q_PREPARE = 2, /* COM_STMT_PREPARE sent; carries the SQL, not a span */
 	PHP_Q_EXECUTE = 3, /* COM_STMT_EXECUTE sent and result header read */
 };
+
+/* php_memcached_event.cmd: the libmemcached call the PHP memcached extension
+ * made. The *_by_key and *_with_initial variants map to the same command. */
+enum php_mc_cmd {
+	PHP_MC_SET       = 1,
+	PHP_MC_ADD       = 2,
+	PHP_MC_REPLACE   = 3,
+	PHP_MC_APPEND    = 4,
+	PHP_MC_PREPEND   = 5,
+	PHP_MC_CAS       = 6,
+	PHP_MC_GET       = 7, /* mget plus the fetches of its results */
+	PHP_MC_DELETE    = 8,
+	PHP_MC_INCREMENT = 9,
+	PHP_MC_DECREMENT = 10,
+	PHP_MC_TOUCH     = 11,
+};
+
+/* Bytes of a memcached key copied, NUL included. memcached keys are at most
+ * 250 bytes. Must stay a power of two, for the same reason as MAX_QUERY_LEN. */
+#define MAX_MC_KEY_LEN  256
+_Static_assert((MAX_MC_KEY_LEN & (MAX_MC_KEY_LEN - 1)) == 0,
+	       "MAX_MC_KEY_LEN must be a power of two");
 
 /* Include paths: when any are set, only functions defined in a file starting
  * with one of up to MAX_INCLUDE_PATHS prefixes produce a span. Patterns are
@@ -102,6 +125,21 @@ struct php_query_event {
 	__u32 depth;     /* PHP call depth the query was issued at */
 	__u64 conn;      /* MYSQLND_CONN_DATA *, pairs a prepare with its executes */
 	char  query[MAX_QUERY_LEN];
+};
+
+/* 352 bytes */
+struct php_memcached_event {
+	struct php_ev_hdr hdr;
+	__u8  cmd;       /* enum php_mc_cmd */
+	__u8  pad0;
+	__u16 rc;        /* memcached_return_t of the call */
+	__u32 depth;     /* PHP call depth the command was issued at */
+	__u32 key_len;   /* length passed to libmemcached; more than fits in key[] when truncated */
+	__u32 nkeys;     /* keys requested: 1, or the number of keys of a multi get */
+	__u32 hits;      /* PHP_MC_GET only: values returned */
+	__u32 pad1;
+	__u64 value_len; /* payload bytes sent, or for PHP_MC_GET received */
+	char  key[MAX_MC_KEY_LEN]; /* first key of a multi get */
 };
 
 #endif /* __PHP_TRACER_H */

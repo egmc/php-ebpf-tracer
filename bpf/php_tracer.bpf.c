@@ -172,6 +172,9 @@ static __always_inline bool path_included(long file)
 	return false;
 }
 
+/* memcached state, see the end of the file. */
+static __always_inline void mc_request_end(__u64 id, struct php_req_state *st);
+
 static __always_inline void fill_hdr(struct php_ev_hdr *h, __u8 type, __u64 id,
 				     const struct php_req_state *st)
 {
@@ -196,6 +199,8 @@ int BPF_USDT(usdt_request_startup, long file, long uri, long method)
 
 	if (targ_pid && tgid != targ_pid)
 		return 0;
+
+	mc_request_end(id, NULL);
 
 	st = bpf_map_lookup_elem(&state_scratch, &zero);
 	if (!st)
@@ -251,6 +256,9 @@ int BPF_USDT(usdt_request_shutdown, long file, long uri, long method)
 	 * aggregator re-parents onto the root span. */
 	if (st->depth)
 		st->flags |= PHP_EV_F_TRUNCATED;
+
+	/* Before the request record, which makes userspace finish the trace. */
+	mc_request_end(id, st);
 
 	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 	if (e) {
@@ -611,4 +619,462 @@ SEC("uretprobe")
 int BPF_URETPROBE(uretprobe_read_result_header, long ret)
 {
 	return query_end(PHP_Q_EXECUTE, ret != 0);
+}
+
+/*
+ * memcached, from uprobes on libmemcached, which the PHP memcached extension
+ * (pecl memcached) is built on. libmemcached exports its API, so userspace
+ * attaches to the symbols below directly:
+ *
+ *   memcached_{set,add,replace,append,prepend}(memc, key, key_len, value, value_len, ...)
+ *   memcached_cas(memc, key, key_len, value, value_len, ...)
+ *   memcached_delete / touch / increment / decrement(memc, key, key_len, ...)
+ *   memcached_{increment,decrement}_with_initial(memc, key, key_len, ...)
+ *       and the *_by_key form of each, which takes a group key first:
+ *       (memc, group_key, group_key_len, key, key_len, ...)
+ *   memcached_get(memc, key, key_len, &value_len, &flags, &rc)
+ *   memcached_get_by_key(memc, group_key, group_key_len, key, key_len, &value_len, &flags, &rc)
+ *       Return the value; the extension's session handler uses them.
+ *   memcached_mget(memc, keys, key_lengths, n)
+ *   memcached_mget_by_key(memc, group_key, group_key_len, keys, key_lengths, n)
+ *       Only send the request; the extension then calls
+ *   memcached_fetch_result(memc, result, &rc)
+ *       until it returns NULL, and memcached_result_length(result) for every
+ *       value it converts. A get therefore lasts from mget to the last fetch.
+ *
+ * Several of these call each other (memcached_delete calls
+ * memcached_delete_by_key, for one), so a thread counts the probed calls in
+ * progress and only the outermost one starts and ends the command.
+ */
+
+/* Command in flight on a thread. */
+struct php_mc_pending {
+	__u64 start_ns;
+	__u64 last_ns;   /* when the latest call of the command returned */
+	__u64 span_id;
+	__u64 parent_span_id;
+	__u64 value_len;
+	__u64 rc_ptr;    /* rc out-parameter of memcached_get or memcached_fetch_result */
+	__u64 len_ptr;   /* value_len out-parameter of memcached_get */
+	__u32 key_len;
+	__u32 nkeys;
+	__u32 hits;
+	__u32 depth;
+	__u32 nest;      /* probed calls in progress */
+	__u16 rc;
+	__u8  cmd;
+	__u8  fetching;  /* PHP_MC_GET: mget returned, results are being fetched */
+	char  key[MAX_MC_KEY_LEN];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, __u64); /* bpf_get_current_pid_tgid() */
+	__type(value, struct php_mc_pending);
+} mc_pending SEC(".maps");
+
+/* struct php_mc_pending does not fit comfortably on the BPF stack. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct php_mc_pending);
+} mc_scratch SEC(".maps");
+
+/* Argument n (7 or 8) at function entry, past the six that x86_64 passes in
+ * registers: on the stack above the return address. arm64 passes eight in
+ * x0-x7. */
+static __always_inline __u64 uprobe_stack_arg(struct pt_regs *ctx, int n)
+{
+#if defined(__TARGET_ARCH_x86)
+	__u64 v = 0;
+
+	bpf_probe_read_user(&v, sizeof(v),
+			    (const void *)(PT_REGS_SP(ctx) + 8 * (n - 6)));
+	return v;
+#elif defined(__TARGET_ARCH_arm64)
+	return n == 7 ? __PT_REGS_CAST(ctx)->regs[6] : __PT_REGS_CAST(ctx)->regs[7];
+#else
+	return 0;
+#endif
+}
+
+/* Copies up to MAX_MC_KEY_LEN - 1 bytes of a length delimited key. */
+static __always_inline void read_mc_key(char *dst, __u64 src, __u32 len)
+{
+	__u32 n = len;
+
+	dst[0] = '\0';
+	if (!src || !len)
+		return;
+	if (n > MAX_MC_KEY_LEN - 1)
+		n = MAX_MC_KEY_LEN - 1;
+	barrier_var(n);
+	n &= MAX_MC_KEY_LEN - 1;
+	if (bpf_probe_read_user(dst, n, (const void *)(unsigned long)src))
+		n = 0;
+	dst[n] = '\0';
+}
+
+/* Sends a finished command to userspace. The caller deletes it afterwards. */
+static __always_inline void mc_emit(__u64 id, struct php_req_state *st,
+				    const struct php_mc_pending *p, __u64 end_ns)
+{
+	struct php_memcached_event *e;
+
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e) {
+		st->dropped++;
+		st->flags |= PHP_EV_F_TRUNCATED;
+		return;
+	}
+
+	fill_hdr(&e->hdr, PHP_EV_MEMCACHED, id, st);
+	e->hdr.ts_start = p->start_ns;
+	e->hdr.ts_end = end_ns;
+	e->hdr.span_id = p->span_id;
+	e->hdr.parent_span_id = p->parent_span_id;
+	e->cmd = p->cmd;
+	e->pad0 = 0;
+	e->rc = p->rc;
+	e->depth = p->depth;
+	e->key_len = p->key_len;
+	e->nkeys = p->nkeys;
+	e->hits = p->hits;
+	e->pad1 = 0;
+	e->value_len = p->value_len;
+	__builtin_memcpy(e->key, p->key, MAX_MC_KEY_LEN);
+	st->emitted++;
+	bpf_ringbuf_submit(e, 0);
+}
+
+/* Ends a get whose results were not fetched to the end, e.g. after
+ * Memcached::getDelayed, as of the last call that belonged to it. Returns
+ * whether nothing is in flight any more. */
+static __always_inline bool mc_flush(__u64 id, struct php_req_state *st)
+{
+	struct php_mc_pending *p;
+
+	p = bpf_map_lookup_elem(&mc_pending, &id);
+	if (!p)
+		return true;
+	if (p->nest)
+		return false;
+	if (p->fetching && st)
+		mc_emit(id, st, p, p->last_ns);
+	bpf_map_delete_elem(&mc_pending, &id);
+
+	return true;
+}
+
+/* Called at both ends of a request: reports a get still being fetched, and
+ * drops whatever else is left, such as a command PHP bailed out of. */
+static __always_inline void mc_request_end(__u64 id, struct php_req_state *st)
+{
+	if (!mc_flush(id, st))
+		bpf_map_delete_elem(&mc_pending, &id);
+}
+
+static __always_inline int mc_begin_get(__u8 cmd, __u64 key, __u64 key_len,
+					__u64 value_len, __u64 nkeys,
+					__u64 len_ptr, __u64 rc_ptr)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_mc_pending *p;
+	struct php_req_state *st;
+	__u32 zero = 0;
+
+	st = bpf_map_lookup_elem(&requests, &id);
+
+	if (!mc_flush(id, st)) {
+		/* Called from within a command in progress. */
+		p = bpf_map_lookup_elem(&mc_pending, &id);
+		if (p)
+			p->nest++;
+		return 0;
+	}
+	if (!st)
+		return 0; /* not inside a traced request */
+
+	p = bpf_map_lookup_elem(&mc_scratch, &zero);
+	if (!p)
+		return 0;
+
+	p->span_id = rand_u64();
+	p->parent_span_id = current_parent(st);
+	p->value_len = value_len;
+	p->rc_ptr = rc_ptr;
+	p->len_ptr = len_ptr;
+	p->key_len = key_len > 0xffffffff ? 0xffffffff : (__u32)key_len;
+	p->nkeys = nkeys > 0xffffffff ? 0xffffffff : (__u32)nkeys;
+	p->hits = 0;
+	p->depth = st->depth;
+	p->nest = 1;
+	p->rc = 0;
+	p->cmd = cmd;
+	p->fetching = 0;
+	/* The caller owns the key until the call returns, but a get is only
+	 * reported after later calls, so copy it now. */
+	read_mc_key(p->key, key, p->key_len);
+	p->start_ns = bpf_ktime_get_ns();
+	p->last_ns = p->start_ns;
+	bpf_map_update_elem(&mc_pending, &id, p, BPF_ANY);
+
+	return 0;
+}
+
+static __always_inline int mc_begin(__u8 cmd, __u64 key, __u64 key_len,
+				    __u64 value_len, __u64 nkeys)
+{
+	return mc_begin_get(cmd, key, key_len, value_len, nkeys, 0, 0);
+}
+
+/* Return of any probed call other than memcached_fetch_result. */
+static __always_inline int mc_return(long rc)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	__u64 now = bpf_ktime_get_ns();
+	struct php_mc_pending *p;
+	struct php_req_state *st;
+
+	p = bpf_map_lookup_elem(&mc_pending, &id);
+	if (!p || !p->nest)
+		return 0;
+	if (--p->nest)
+		return 0;
+
+	p->last_ns = now;
+	p->rc = (__u16)rc;
+	if (p->cmd == PHP_MC_GET) {
+		/* The results are read by the fetches that follow. If the
+		 * extension does not fetch them, the next command or the end
+		 * of the request reports the get as it is now. */
+		p->fetching = 1;
+		return 0;
+	}
+
+	st = bpf_map_lookup_elem(&requests, &id);
+	if (st)
+		mc_emit(id, st, p, now);
+	bpf_map_delete_elem(&mc_pending, &id);
+
+	return 0;
+}
+
+#define MC_KEY_PROBE(name, cmd)                                                \
+	SEC("uprobe")                                                          \
+	int BPF_UPROBE(uprobe_mc_##name, void *memc, const char *key,          \
+		       __u64 key_len)                                          \
+	{                                                                      \
+		return mc_begin(cmd, (__u64)key, key_len, 0, 1);               \
+	}
+
+#define MC_KEY_BY_KEY_PROBE(name, cmd)                                         \
+	SEC("uprobe")                                                          \
+	int BPF_UPROBE(uprobe_mc_##name##_by_key, void *memc,                  \
+		       const char *group_key, __u64 group_key_len,             \
+		       const char *key, __u64 key_len)                         \
+	{                                                                      \
+		return mc_begin(cmd, (__u64)key, key_len, 0, 1);               \
+	}
+
+#define MC_STORE_PROBE(name, cmd)                                              \
+	SEC("uprobe")                                                          \
+	int BPF_UPROBE(uprobe_mc_##name, void *memc, const char *key,          \
+		       __u64 key_len, const char *value, __u64 value_len)      \
+	{                                                                      \
+		return mc_begin(cmd, (__u64)key, key_len, value_len, 1);       \
+	}
+
+#define MC_STORE_BY_KEY_PROBE(name, cmd)                                       \
+	SEC("uprobe")                                                          \
+	int BPF_UPROBE(uprobe_mc_##name##_by_key, void *memc,                  \
+		       const char *group_key, __u64 group_key_len,             \
+		       const char *key, __u64 key_len)                         \
+	{                                                                      \
+		return mc_begin(cmd, (__u64)key, key_len,                      \
+				uprobe_stack_arg(ctx, 7), 1);                  \
+	}
+
+MC_STORE_PROBE(set, PHP_MC_SET)
+MC_STORE_PROBE(add, PHP_MC_ADD)
+MC_STORE_PROBE(replace, PHP_MC_REPLACE)
+MC_STORE_PROBE(append, PHP_MC_APPEND)
+MC_STORE_PROBE(prepend, PHP_MC_PREPEND)
+MC_STORE_PROBE(cas, PHP_MC_CAS)
+MC_STORE_BY_KEY_PROBE(set, PHP_MC_SET)
+MC_STORE_BY_KEY_PROBE(add, PHP_MC_ADD)
+MC_STORE_BY_KEY_PROBE(replace, PHP_MC_REPLACE)
+MC_STORE_BY_KEY_PROBE(append, PHP_MC_APPEND)
+MC_STORE_BY_KEY_PROBE(prepend, PHP_MC_PREPEND)
+MC_STORE_BY_KEY_PROBE(cas, PHP_MC_CAS)
+MC_KEY_PROBE(delete, PHP_MC_DELETE)
+MC_KEY_PROBE(touch, PHP_MC_TOUCH)
+MC_KEY_PROBE(increment, PHP_MC_INCREMENT)
+MC_KEY_PROBE(decrement, PHP_MC_DECREMENT)
+MC_KEY_BY_KEY_PROBE(delete, PHP_MC_DELETE)
+MC_KEY_BY_KEY_PROBE(touch, PHP_MC_TOUCH)
+MC_KEY_BY_KEY_PROBE(increment, PHP_MC_INCREMENT)
+MC_KEY_BY_KEY_PROBE(decrement, PHP_MC_DECREMENT)
+
+/* Multi get: the key reported is the first one. */
+static __always_inline int mc_mget(const char *const *keys, const __u64 *key_lengths,
+				   __u64 n)
+{
+	__u64 key = 0, key_len = 0;
+
+	if (keys && key_lengths && n) {
+		bpf_probe_read_user(&key, sizeof(key), keys);
+		bpf_probe_read_user(&key_len, sizeof(key_len), key_lengths);
+	}
+
+	return mc_begin(PHP_MC_GET, key, key_len, 0, n);
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_mc_mget, void *memc, const char *const *keys,
+	       const __u64 *key_lengths, __u64 n)
+{
+	return mc_mget(keys, key_lengths, n);
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_mc_mget_by_key, void *memc, const char *group_key,
+	       __u64 group_key_len, const char *const *keys,
+	       const __u64 *key_lengths, __u64 n)
+{
+	return mc_mget(keys, key_lengths, n);
+}
+
+SEC("uretprobe")
+int BPF_URETPROBE(uretprobe_mc_return, long rc)
+{
+	return mc_return(rc);
+}
+
+/* Single get. Reported when it returns, so it does not go through mc_return,
+ * which would wait for fetches. */
+SEC("uprobe")
+int BPF_UPROBE(uprobe_mc_get, void *memc, const char *key, __u64 key_len,
+	       __u64 *value_len, __u32 *flags, void *rc)
+{
+	return mc_begin_get(PHP_MC_GET, (__u64)key, key_len, 0, 1,
+			    (__u64)value_len, (__u64)rc);
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_mc_get_by_key, void *memc, const char *group_key,
+	       __u64 group_key_len, const char *key, __u64 key_len,
+	       __u64 *value_len)
+{
+	return mc_begin_get(PHP_MC_GET, (__u64)key, key_len, 0, 1,
+			    (__u64)value_len, uprobe_stack_arg(ctx, 8));
+}
+
+SEC("uretprobe")
+int BPF_URETPROBE(uretprobe_mc_get, void *value)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	__u64 now = bpf_ktime_get_ns();
+	struct php_mc_pending *p;
+	struct php_req_state *st;
+	__u64 len = 0;
+	__u32 rc = 0;
+
+	p = bpf_map_lookup_elem(&mc_pending, &id);
+	if (!p || !p->nest || p->fetching)
+		return 0;
+	if (--p->nest)
+		return 0;
+
+	if (value) {
+		p->hits = 1;
+		if (p->len_ptr &&
+		    !bpf_probe_read_user(&len, sizeof(len), (const void *)(unsigned long)p->len_ptr))
+			p->value_len = len;
+	}
+	if (p->rc_ptr &&
+	    !bpf_probe_read_user(&rc, sizeof(rc), (const void *)(unsigned long)p->rc_ptr))
+		p->rc = (__u16)rc;
+
+	st = bpf_map_lookup_elem(&requests, &id);
+	if (st)
+		mc_emit(id, st, p, now);
+	bpf_map_delete_elem(&mc_pending, &id);
+
+	return 0;
+}
+
+/* Returns the get whose results are being fetched on this thread, if any. */
+static __always_inline struct php_mc_pending *mc_fetching(__u64 id)
+{
+	struct php_mc_pending *p;
+
+	p = bpf_map_lookup_elem(&mc_pending, &id);
+	if (!p || !p->fetching)
+		return NULL;
+
+	return p;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_mc_fetch_result, void *memc, void *result, void *rc)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_mc_pending *p = mc_fetching(id);
+
+	if (!p || p->nest)
+		return 0;
+	/* Counted as a call in progress so mc_begin treats anything it calls as
+	 * nested and memcached_result_length below skips its own calls. */
+	p->nest = 1;
+	p->rc_ptr = (__u64)rc;
+
+	return 0;
+}
+
+SEC("uretprobe")
+int BPF_URETPROBE(uretprobe_mc_fetch_result, void *result)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_mc_pending *p = mc_fetching(id);
+	struct php_req_state *st;
+	__u32 rc = 0;
+
+	if (!p || p->nest != 1)
+		return 0;
+	p->nest = 0;
+	p->last_ns = bpf_ktime_get_ns();
+
+	if (result) {
+		p->hits++;
+		return 0;
+	}
+
+	/* No more results: the get is over. Keep an error mget reported. */
+	if (!p->rc && p->rc_ptr &&
+	    !bpf_probe_read_user(&rc, sizeof(rc), (const void *)(unsigned long)p->rc_ptr))
+		p->rc = (__u16)rc;
+
+	st = bpf_map_lookup_elem(&requests, &id);
+	if (st)
+		mc_emit(id, st, p, p->last_ns);
+	bpf_map_delete_elem(&mc_pending, &id);
+
+	return 0;
+}
+
+/* The extension calls memcached_result_length once for every value it turns
+ * into a PHP value, outside memcached_fetch_result. */
+SEC("uretprobe")
+int BPF_URETPROBE(uretprobe_mc_result_length, __u64 len)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_mc_pending *p = mc_fetching(id);
+
+	if (p && !p->nest)
+		p->value_len += len;
+
+	return 0;
 }

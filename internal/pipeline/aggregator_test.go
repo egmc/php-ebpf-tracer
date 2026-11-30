@@ -389,3 +389,60 @@ func TestExecuteTakesSQLFromPrepare(t *testing.T) {
 		}
 	}
 }
+
+func memcachedEvent(key, span, parent uint64, startNS, endNS uint64, cmd uint8, mkey string) *event.Event {
+	e := funcEvent(key, span, parent, startNS, endNS, "", 3)
+	e.Type = event.TypeMemcached
+	e.MCCommand = cmd
+	e.MCKey = mkey
+	e.MCKeyLen = uint32(len(mkey))
+	e.MCKeys = 1
+
+	return e
+}
+
+func TestMemcachedSpans(t *testing.T) {
+	sink := &capture{}
+	// A command shorter than -min-span is still kept.
+	agg := New(Config{MinSpanDuration: time.Millisecond}, sink)
+
+	const key = uint64(22)<<32 | 22
+	now := time.Now()
+	agg.Handle(startEvent(key, 0), now)
+	get := memcachedEvent(key, 0xc1, 0xa, 20, 30, event.MemcachedGet, "user:1")
+	get.MCKeys, get.MCHits, get.MCValueLen, get.MCReturn = 3, 2, 120, 21
+	agg.Handle(get, now)
+	set := memcachedEvent(key, 0xc2, 0xa, 40, 50, event.MemcachedSet, "user:")
+	set.MCKeyLen = 300
+	set.MCValueLen = 42
+	agg.Handle(set, now)
+	agg.Handle(memcachedEvent(key, 0xc3, 0xa, 60, 70, 99, "unknown"), now)
+	agg.Handle(funcEvent(key, 0xa, rootID, 10, uint64(5*time.Millisecond), "cache", 0), now)
+	agg.Handle(endEvent(key, 0, uint64(10*time.Millisecond)), now)
+
+	r := sink.got[0]
+	var cmds []*MemcachedCommand
+	for i := range r.Spans {
+		s := &r.Spans[i]
+		if s.Memcached == nil {
+			continue
+		}
+		if s.ParentID != 0xa || s.Depth != 3 {
+			t.Errorf("span %#x: parent %#x depth %d", s.SpanID, s.ParentID, s.Depth)
+		}
+		cmds = append(cmds, s.Memcached)
+	}
+	if len(cmds) != 2 {
+		t.Fatalf("got %d commands, want 2: %+v", len(cmds), r.Spans)
+	}
+	if c := cmds[0]; c.Command != "get" || c.Key != "user:1" || c.KeyTruncated ||
+		c.Keys != 3 || c.Hits != 2 || c.ValueLength != 120 || c.Return != 21 {
+		t.Errorf("get = %+v", c)
+	}
+	if c := cmds[1]; c.Command != "set" || !c.KeyTruncated || c.ValueLength != 42 {
+		t.Errorf("set = %+v", c)
+	}
+	if s := agg.Stats(); s.MemcachedCommands != 2 {
+		t.Errorf("MemcachedCommands = %d, want 2", s.MemcachedCommands)
+	}
+}

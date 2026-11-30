@@ -69,6 +69,9 @@ type Config struct {
 	// RawQueries exports SQL as captured. By default string and numeric
 	// literals are replaced with ?, since they may hold personal data.
 	RawQueries bool
+	// RawURLs exports the URLs of HTTP requests with their query values. By
+	// default they are replaced with REDACTED; credentials always are.
+	RawURLs bool
 
 	Clock  monoclock.Clock
 	Logger *slog.Logger
@@ -275,6 +278,9 @@ func (e *Exporter) Export(r *pipeline.Request) {
 		case s.Memcached != nil:
 			name, attrs = memcachedNameAndAttributes(s)
 			kind = trace.SpanKindClient
+		case s.HTTP != nil:
+			name, attrs = e.httpNameAndAttributes(s)
+			kind = trace.SpanKindClient
 		}
 
 		e.gen.spanID = spanIDFrom(s.SpanID)
@@ -288,6 +294,11 @@ func (e *Exporter) Export(r *pipeline.Request) {
 		}
 		if s.Memcached != nil && memcachedFailed(s.Memcached.Return) {
 			span.SetStatus(codes.Error, "libmemcached returned "+memcachedReturnName(s.Memcached.Return))
+		}
+		if s.HTTP != nil {
+			if failed, errType := httpFailed(s.HTTP); failed {
+				span.SetStatus(codes.Error, errType)
+			}
 		}
 		ctxByID[s.SpanID] = childCtx
 		span.End(trace.WithTimestamp(e.clock.Time(s.EndNS)))

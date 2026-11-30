@@ -446,3 +446,57 @@ func TestMemcachedSpans(t *testing.T) {
 		t.Errorf("MemcachedCommands = %d, want 2", s.MemcachedCommands)
 	}
 }
+
+func httpEvent(key, span, parent uint64, startNS, endNS uint64, method uint8, url string) *event.Event {
+	e := funcEvent(key, span, parent, startNS, endNS, "", 4)
+	e.Type = event.TypeHTTP
+	e.HTTPMethod = method
+	e.HTTPURL = url
+
+	return e
+}
+
+func TestHTTPSpans(t *testing.T) {
+	sink := &capture{}
+	// A request shorter than -min-span is still kept.
+	agg := New(Config{MinSpanDuration: time.Millisecond}, sink)
+
+	const key = uint64(23)<<32 | 23
+	now := time.Now()
+	agg.Handle(startEvent(key, 0), now)
+	get := httpEvent(key, 0xd1, 0xa, 20, 30, event.HTTPGet, "https://api.example.com/v1")
+	get.HTTPStatus = 200
+	agg.Handle(get, now)
+	patch := httpEvent(key, 0xd2, 0xa, 40, 50, event.HTTPPost, "https://api.example.com/v1/x")
+	patch.HTTPCustomMethod = "PATCH"
+	patch.HTTPFlags = event.HTTPFlagMulti | event.HTTPFlagURLTruncated
+	patch.HTTPResult = 28
+	agg.Handle(patch, now)
+	agg.Handle(funcEvent(key, 0xa, rootID, 10, uint64(5*time.Millisecond), "client", 0), now)
+	agg.Handle(endEvent(key, 0, uint64(10*time.Millisecond)), now)
+
+	r := sink.got[0]
+	var reqs []*HTTPRequest
+	for i := range r.Spans {
+		s := &r.Spans[i]
+		if s.HTTP == nil {
+			continue
+		}
+		if s.ParentID != 0xa || s.Depth != 4 {
+			t.Errorf("span %#x: parent %#x depth %d", s.SpanID, s.ParentID, s.Depth)
+		}
+		reqs = append(reqs, s.HTTP)
+	}
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2: %+v", len(reqs), r.Spans)
+	}
+	if h := reqs[0]; h.Method != "GET" || h.URL != "https://api.example.com/v1" || h.Status != 200 || h.Multi {
+		t.Errorf("get = %+v", h)
+	}
+	if h := reqs[1]; h.Method != "PATCH" || !h.Multi || !h.URLTruncated || h.Result != 28 {
+		t.Errorf("patch = %+v", h)
+	}
+	if s := agg.Stats(); s.HTTPRequests != 2 {
+		t.Errorf("HTTPRequests = %d, want 2", s.HTTPRequests)
+	}
+}

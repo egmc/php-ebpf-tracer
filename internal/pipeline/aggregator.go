@@ -57,6 +57,7 @@ type Stats struct {
 	SpansOrphaned     uint64
 	Queries           uint64 // query spans buffered, included in SpansBuffered
 	MemcachedCommands uint64 // memcached spans buffered, included in SpansBuffered
+	HTTPRequests      uint64 // HTTP spans buffered, included in SpansBuffered
 	InFlight          int
 }
 
@@ -108,6 +109,8 @@ func (a *Aggregator) Handle(ev *event.Event, now time.Time) {
 		a.onQuery(ev, now)
 	case event.TypeMemcached:
 		a.onMemcached(ev, now)
+	case event.TypeHTTP:
+		a.onHTTP(ev, now)
 	case event.TypeReqEnd:
 		a.onRequestEnd(ev)
 	}
@@ -286,6 +289,45 @@ func (a *Aggregator) onMemcached(ev *event.Event, now time.Time) {
 	})
 	a.stats.SpansBuffered++
 	a.stats.MemcachedCommands++
+}
+
+// httpMethods names enum php_http_method.
+var httpMethods = map[uint8]string{
+	event.HTTPGet:  "GET",
+	event.HTTPPost: "POST",
+	event.HTTPPut:  "PUT",
+	event.HTTPHead: "HEAD",
+}
+
+// onHTTP turns a libcurl transfer into a span. Like queries, these are not
+// subject to MinSpanDuration but count towards MaxSpansPerRequest.
+func (a *Aggregator) onHTTP(ev *event.Event, now time.Time) {
+	r := a.request(ev, now)
+	if r == nil || !a.admit(r) {
+		return
+	}
+
+	method := ev.HTTPCustomMethod
+	if method == "" {
+		method = httpMethods[ev.HTTPMethod]
+	}
+	r.Spans = append(r.Spans, Span{
+		SpanID:   ev.SpanID,
+		ParentID: ev.ParentSpanID,
+		Depth:    ev.Depth,
+		StartNS:  ev.TsStart,
+		EndNS:    ev.TsEnd,
+		HTTP: &HTTPRequest{
+			Method:       method,
+			URL:          ev.HTTPURL,
+			URLTruncated: ev.HTTPFlags&event.HTTPFlagURLTruncated != 0,
+			Status:       ev.HTTPStatus,
+			Result:       ev.HTTPResult,
+			Multi:        ev.HTTPFlags&event.HTTPFlagMulti != 0,
+		},
+	})
+	a.stats.SpansBuffered++
+	a.stats.HTTPRequests++
 }
 
 // maxDropped bounds how many dropped span ids one request remembers for

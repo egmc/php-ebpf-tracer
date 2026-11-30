@@ -5,7 +5,8 @@ package pipeline
 import "sort"
 
 // Span is one completed PHP userland function call, a database query when
-// Query is set, or a memcached command when Memcached is set.
+// Query is set, a memcached command when Memcached is set, or an HTTP request
+// when HTTP is set.
 type Span struct {
 	SpanID   uint64
 	ParentID uint64
@@ -23,6 +24,25 @@ type Span struct {
 	// Memcached is set for a memcached command; Func, Class, File and
 	// Lineno are then empty.
 	Memcached *MemcachedCommand
+	// HTTP is set for a request made through libcurl; Func, Class, File
+	// and Lineno are then empty.
+	HTTP *HTTPRequest
+}
+
+// HTTPRequest describes a transfer of the PHP curl extension.
+type HTTPRequest struct {
+	// Method is the request method, upper case as sent.
+	Method string
+	// URL is the URL as set with CURLOPT_URL, possibly cut short; see
+	// URLTruncated.
+	URL          string
+	URLTruncated bool
+	// Status is the response status, 0 when PHP did not read it.
+	Status uint16
+	// Result is the CURLcode of the transfer.
+	Result uint32
+	// Multi is set when the transfer ran through curl_multi_exec.
+	Multi bool
 }
 
 // MemcachedCommand describes a command of the PHP memcached extension, as
@@ -46,7 +66,7 @@ type MemcachedCommand struct {
 }
 
 // Client reports whether the span is a call to a database or cache.
-func (s *Span) Client() bool { return s.Query != nil || s.Memcached != nil }
+func (s *Span) Client() bool { return s.Query != nil || s.Memcached != nil || s.HTTP != nil }
 
 // Query describes a MySQL query issued through mysqlnd.
 type Query struct {
@@ -238,9 +258,9 @@ func (r *Request) finalize(minSpanNS uint64) int {
 
 	kept := make(map[uint64]bool, len(r.Spans))
 	for i := range r.Spans {
-		// Queries and memcached commands were asked for explicitly and are
-		// rarely the noise the duration filter is for, so they are always
-		// kept.
+		// Queries, memcached commands and HTTP requests were asked for
+		// explicitly and are rarely the noise the duration filter is for,
+		// so they are always kept.
 		kept[r.Spans[i].SpanID] = r.Spans[i].Client() || r.Spans[i].DurationNS() >= minSpanNS
 	}
 

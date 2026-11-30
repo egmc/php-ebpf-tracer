@@ -1078,3 +1078,481 @@ int BPF_URETPROBE(uretprobe_mc_result_length, __u64 len)
 
 	return 0;
 }
+
+/*
+ * HTTP requests, from uprobes on libcurl, which the PHP curl extension (and so
+ * Guzzle, Laravel's HTTP client...) is built on. Its API is exported:
+ *
+ *   curl_easy_setopt(handle, option, arg)
+ *       The URL and the options that decide the method, kept per handle.
+ *   curl_easy_perform(handle)
+ *       curl_exec: the whole transfer.
+ *   curl_multi_add_handle(multi, handle) ... curl_multi_info_read() -> CURLMsg
+ *       curl_multi_exec: from adding the handle to the message that says it
+ *       is done.
+ *   curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status)
+ *       curl_getinfo: the response status, when PHP asks for it.
+ *   curl_easy_reset, curl_easy_cleanup, curl_easy_duphandle
+ *       Keep the per-handle state in step with the handle.
+ *
+ * A finished transfer waits for curl_getinfo to read its status, and is
+ * reported then, or at the latest when its handle is reused, reset or freed.
+ * PHP frees every handle before request__shutdown.
+ *
+ * curl_easy_perform drives the transfer through curl_multi_add_handle,
+ * curl_multi_info_read and curl_multi_remove_handle itself, so those leave a
+ * handle curl_easy_perform is running alone.
+ */
+
+/* From curl/curl.h and curl/multi.h; stable across libcurl 7 and 8. */
+#define PHP_CURLOPT_URL             10002
+#define PHP_CURLOPT_POSTFIELDS      10015
+#define PHP_CURLOPT_HTTPPOST        10024
+#define PHP_CURLOPT_CUSTOMREQUEST   10036
+#define PHP_CURLOPT_COPYPOSTFIELDS  10165
+#define PHP_CURLOPT_MIMEPOST        10269
+#define PHP_CURLOPT_NOBODY          44
+#define PHP_CURLOPT_UPLOAD          46
+#define PHP_CURLOPT_POST            47
+#define PHP_CURLOPT_PUT             54
+#define PHP_CURLOPT_HTTPGET         80
+#define PHP_CURLINFO_RESPONSE_CODE  0x200002
+#define PHP_CURLMSG_DONE            1
+
+enum php_curl_state {
+	PHP_CURL_IDLE    = 0,
+	PHP_CURL_RUNNING = 1,
+	PHP_CURL_DONE    = 2, /* finished, not reported yet */
+};
+
+/* CURL * handles are only unique within a process. */
+struct php_curl_key {
+	__u64 tgid;
+	__u64 handle;
+};
+
+struct php_curl_handle {
+	/* The transfer in flight or waiting to be reported. */
+	__u64 start_ns;
+	__u64 end_ns;
+	__u64 span_id;
+	__u64 parent_span_id;
+	__u64 trace_id_hi; /* request it belongs to */
+	__u64 trace_id_lo;
+	__u32 depth;
+	__u32 result;
+	__u16 status;
+	__u8  state;  /* enum php_curl_state */
+	__u8  multi;
+	/* Options, from curl_easy_setopt. */
+	__u8  method; /* enum php_http_method */
+	__u8  url_truncated;
+	__u8  pad[2];
+	char  custom_method[MAX_HTTP_METHOD_LEN];
+	char  url[MAX_HTTP_URL_LEN];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct php_curl_key);
+	__type(value, struct php_curl_handle);
+} curl_handles SEC(".maps");
+
+/* Zeroed template for new entries, too large for the stack. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct php_curl_handle);
+} curl_scratch SEC(".maps");
+
+/* Arguments a return probe needs, per thread (bpf_get_current_pid_tgid()). */
+struct php_curl_call {
+	__u64 handle;
+	__u64 out; /* curl_easy_getinfo's status pointer */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, __u64);
+	__type(value, struct php_curl_call);
+} curl_perform_calls SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, __u64);
+	__type(value, struct php_curl_call);
+} curl_getinfo_calls SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, __u64);
+	__type(value, struct php_curl_call);
+} curl_dup_calls SEC(".maps");
+
+static __always_inline struct php_curl_key curl_key(__u64 handle)
+{
+	struct php_curl_key k = {
+		.tgid = bpf_get_current_pid_tgid() >> 32,
+		.handle = handle,
+	};
+
+	return k;
+}
+
+/* Returns the state of handle, creating it with the defaults when asked. */
+static __always_inline struct php_curl_handle *curl_handle(__u64 handle, bool create)
+{
+	struct php_curl_key k = curl_key(handle);
+	struct php_curl_handle *h;
+	__u32 zero = 0;
+
+	h = bpf_map_lookup_elem(&curl_handles, &k);
+	if (h || !create || !handle)
+		return h;
+
+	h = bpf_map_lookup_elem(&curl_scratch, &zero);
+	if (!h)
+		return NULL;
+	__builtin_memset(h, 0, sizeof(*h));
+	h->method = PHP_HTTP_GET;
+	bpf_map_update_elem(&curl_handles, &k, h, BPF_NOEXIST);
+
+	return bpf_map_lookup_elem(&curl_handles, &k);
+}
+
+/* Reports a finished transfer, if it belongs to the request now running. */
+static __always_inline void curl_report(struct php_curl_handle *h)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_http_event *e;
+	struct php_req_state *st;
+
+	if (h->state != PHP_CURL_DONE)
+		return;
+	h->state = PHP_CURL_IDLE;
+
+	st = bpf_map_lookup_elem(&requests, &id);
+	if (!st || st->trace_id_hi != h->trace_id_hi || st->trace_id_lo != h->trace_id_lo)
+		return;
+
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e) {
+		st->dropped++;
+		st->flags |= PHP_EV_F_TRUNCATED;
+		return;
+	}
+
+	fill_hdr(&e->hdr, PHP_EV_HTTP, id, st);
+	e->hdr.ts_start = h->start_ns;
+	e->hdr.ts_end = h->end_ns;
+	e->hdr.span_id = h->span_id;
+	e->hdr.parent_span_id = h->parent_span_id;
+	e->result = h->result;
+	e->status = h->status;
+	e->method = h->method;
+	e->flags = (h->url_truncated ? PHP_HTTP_F_URL_TRUNCATED : 0) |
+		   (h->multi ? PHP_HTTP_F_MULTI : 0);
+	e->depth = h->depth;
+	e->pad0 = 0;
+	__builtin_memcpy(e->custom_method, h->custom_method, MAX_HTTP_METHOD_LEN);
+	__builtin_memcpy(e->url, h->url, MAX_HTTP_URL_LEN);
+	st->emitted++;
+	bpf_ringbuf_submit(e, 0);
+}
+
+/* Starts a transfer on h, reporting the previous one first. */
+static __always_inline void curl_start(struct php_curl_handle *h, bool multi)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_req_state *st;
+
+	curl_report(h);
+
+	st = bpf_map_lookup_elem(&requests, &id);
+	if (!st)
+		return; /* not inside a traced request */
+
+	h->span_id = rand_u64();
+	h->parent_span_id = current_parent(st);
+	h->trace_id_hi = st->trace_id_hi;
+	h->trace_id_lo = st->trace_id_lo;
+	h->depth = st->depth;
+	h->result = 0;
+	h->status = 0;
+	h->multi = multi;
+	h->state = PHP_CURL_RUNNING;
+	h->start_ns = bpf_ktime_get_ns();
+	h->end_ns = h->start_ns;
+}
+
+static __always_inline void curl_finish(struct php_curl_handle *h, long result)
+{
+	h->end_ns = bpf_ktime_get_ns();
+	h->result = (__u32)result;
+	h->state = PHP_CURL_DONE;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_curl_setopt, void *handle, long option, long arg)
+{
+	struct php_curl_handle *h;
+	char c = 0;
+	long n;
+
+	switch (option) {
+	case PHP_CURLOPT_URL:
+	case PHP_CURLOPT_CUSTOMREQUEST:
+	case PHP_CURLOPT_NOBODY:
+	case PHP_CURLOPT_UPLOAD:
+	case PHP_CURLOPT_PUT:
+	case PHP_CURLOPT_POST:
+	case PHP_CURLOPT_HTTPGET:
+	case PHP_CURLOPT_POSTFIELDS:
+	case PHP_CURLOPT_COPYPOSTFIELDS:
+	case PHP_CURLOPT_HTTPPOST:
+	case PHP_CURLOPT_MIMEPOST:
+		break;
+	default:
+		return 0; /* most calls: PHP sets a dozen options per handle */
+	}
+
+	h = curl_handle((__u64)handle, true);
+	if (!h)
+		return 0;
+
+	/* The method follows libcurl's own rules in setopt.c. */
+	switch (option) {
+	case PHP_CURLOPT_URL:
+		h->url[0] = '\0';
+		h->url_truncated = 0;
+		if (!arg)
+			break;
+		n = bpf_probe_read_user_str(h->url, sizeof(h->url), (const void *)arg);
+		if (n == sizeof(h->url) &&
+		    !bpf_probe_read_user(&c, sizeof(c), (const void *)(arg + sizeof(h->url) - 1)) && c)
+			h->url_truncated = 1;
+		break;
+	case PHP_CURLOPT_CUSTOMREQUEST:
+		h->custom_method[0] = '\0';
+		if (arg)
+			bpf_probe_read_user_str(h->custom_method, sizeof(h->custom_method),
+						(const void *)arg);
+		break;
+	case PHP_CURLOPT_NOBODY:
+		if (arg)
+			h->method = PHP_HTTP_HEAD;
+		else if (h->method == PHP_HTTP_HEAD)
+			h->method = PHP_HTTP_GET;
+		break;
+	case PHP_CURLOPT_UPLOAD:
+	case PHP_CURLOPT_PUT:
+		h->method = arg ? PHP_HTTP_PUT : PHP_HTTP_GET;
+		break;
+	case PHP_CURLOPT_POST:
+		h->method = arg ? PHP_HTTP_POST : PHP_HTTP_GET;
+		break;
+	case PHP_CURLOPT_HTTPGET:
+		if (arg)
+			h->method = PHP_HTTP_GET;
+		break;
+	default: /* the options that set a request body */
+		h->method = PHP_HTTP_POST;
+		break;
+	}
+
+	return 0;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_curl_perform, void *handle)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_curl_call call = { .handle = (__u64)handle };
+	struct php_curl_handle *h;
+
+	if (!bpf_map_lookup_elem(&requests, &id))
+		return 0;
+	h = curl_handle(call.handle, true);
+	if (!h)
+		return 0;
+
+	curl_start(h, false);
+	bpf_map_update_elem(&curl_perform_calls, &id, &call, BPF_ANY);
+
+	return 0;
+}
+
+SEC("uretprobe")
+int BPF_URETPROBE(uretprobe_curl_perform, long result)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_curl_handle *h;
+	struct php_curl_call *call;
+
+	call = bpf_map_lookup_elem(&curl_perform_calls, &id);
+	if (!call)
+		return 0;
+
+	h = curl_handle(call->handle, false);
+	if (h && h->state == PHP_CURL_RUNNING && !h->multi)
+		curl_finish(h, result);
+	bpf_map_delete_elem(&curl_perform_calls, &id);
+
+	return 0;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_curl_multi_add_handle, void *multi, void *handle)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_curl_handle *h;
+
+	if (!bpf_map_lookup_elem(&requests, &id))
+		return 0;
+	h = curl_handle((__u64)handle, true);
+	if (!h || h->state == PHP_CURL_RUNNING)
+		return 0; /* curl_easy_perform's own, or added twice */
+
+	curl_start(h, true);
+
+	return 0;
+}
+
+/* struct CURLMsg */
+struct php_curl_msg {
+	__u32 msg;
+	__u32 pad;
+	__u64 easy_handle;
+	__u32 result; /* union { void *whatever; CURLcode result; } */
+	__u32 pad1;
+};
+
+SEC("uretprobe")
+int BPF_URETPROBE(uretprobe_curl_multi_info_read, void *msg)
+{
+	struct php_curl_handle *h;
+	struct php_curl_msg m;
+
+	if (!msg || bpf_probe_read_user(&m, sizeof(m), msg) || m.msg != PHP_CURLMSG_DONE)
+		return 0;
+
+	/* PHP reads the message soon after curl_multi_exec has finished the
+	 * transfer, which is as close as the probes get to its end. */
+	h = curl_handle(m.easy_handle, false);
+	if (h && h->state == PHP_CURL_RUNNING && h->multi)
+		curl_finish(h, m.result);
+
+	return 0;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_curl_multi_remove_handle, void *multi, void *handle)
+{
+	struct php_curl_handle *h = curl_handle((__u64)handle, false);
+
+	/* Removed before it finished: there is no result to report. */
+	if (h && h->state == PHP_CURL_RUNNING && h->multi)
+		h->state = PHP_CURL_IDLE;
+
+	return 0;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_curl_getinfo, void *handle, long info, void *out)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_curl_call call = { .handle = (__u64)handle, .out = (__u64)out };
+	struct php_curl_handle *h;
+
+	if (info != PHP_CURLINFO_RESPONSE_CODE || !out)
+		return 0;
+	h = curl_handle(call.handle, false);
+	if (!h || h->state != PHP_CURL_DONE)
+		return 0;
+
+	bpf_map_update_elem(&curl_getinfo_calls, &id, &call, BPF_ANY);
+
+	return 0;
+}
+
+SEC("uretprobe")
+int BPF_URETPROBE(uretprobe_curl_getinfo, long rc)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_curl_handle *h;
+	struct php_curl_call *call;
+	long status = 0;
+
+	call = bpf_map_lookup_elem(&curl_getinfo_calls, &id);
+	if (!call)
+		return 0;
+
+	h = curl_handle(call->handle, false);
+	if (h && h->state == PHP_CURL_DONE) {
+		if (rc == 0 &&
+		    !bpf_probe_read_user(&status, sizeof(status), (const void *)call->out))
+			h->status = (__u16)status;
+		curl_report(h);
+	}
+	bpf_map_delete_elem(&curl_getinfo_calls, &id);
+
+	return 0;
+}
+
+/* curl_easy_reset and curl_easy_cleanup: both drop the options. */
+SEC("uprobe")
+int BPF_UPROBE(uprobe_curl_forget, void *handle)
+{
+	struct php_curl_key k = curl_key((__u64)handle);
+	struct php_curl_handle *h;
+
+	h = bpf_map_lookup_elem(&curl_handles, &k);
+	if (!h)
+		return 0;
+	curl_report(h);
+	bpf_map_delete_elem(&curl_handles, &k);
+
+	return 0;
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_curl_duphandle, void *handle)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_curl_call call = { .handle = (__u64)handle };
+
+	bpf_map_update_elem(&curl_dup_calls, &id, &call, BPF_ANY);
+
+	return 0;
+}
+
+/* curl_copy_handle: the copy starts with the options of the original. */
+SEC("uretprobe")
+int BPF_URETPROBE(uretprobe_curl_duphandle, void *copy)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct php_curl_handle *src, *dst;
+	struct php_curl_call *call;
+	struct php_curl_key k;
+
+	call = bpf_map_lookup_elem(&curl_dup_calls, &id);
+	if (!call)
+		return 0;
+
+	src = curl_handle(call->handle, false);
+	if (copy && src) {
+		k = curl_key((__u64)copy);
+		bpf_map_update_elem(&curl_handles, &k, src, BPF_ANY);
+		dst = bpf_map_lookup_elem(&curl_handles, &k);
+		if (dst)
+			dst->state = PHP_CURL_IDLE;
+	}
+	bpf_map_delete_elem(&curl_dup_calls, &id);
+
+	return 0;
+}

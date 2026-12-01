@@ -31,6 +31,9 @@ OTLP で送信する自動計装エージェントです。PHP 側にはエク�
   クエリを、それを発行した PHP 関数の子スパンとして送ります。
 - **memcached コマンド** (`-trace-memcached`): libmemcached に uprobe を張り、
   memcached 拡張 (pecl memcached) のコマンドをキー・ペイロード長付きのスパンとして送ります。
+- **HTTP リクエスト** (`-trace-curl`): libcurl に uprobe を張り、curl 拡張 (`curl_exec`,
+  `curl_multi_exec`、それを使う Guzzle や Laravel の HTTP クライアント) のリクエストを、
+  メソッド・URL・ステータス付きのスパンとして送ります。
 - **ID はカーネルで採番**: trace id / span id を BPF 側で生成し、Go 側は
   そのまま OTel スパンに載せます。
 
@@ -215,6 +218,9 @@ gcx resources push -p examples/grafana
 | `-mysql-raw-query` | `false` | SQL をそのまま送る。既定では文字列・数値リテラルを `?` に置き換える |
 | `-trace-memcached` | `false` | memcached 拡張のコマンドをスパンにする ([memcached コマンド](#memcached-コマンド)) |
 | `-libmemcached` | (自動検出) | memcached 拡張がリンクしている libmemcached.so のパス |
+| `-trace-curl` | `false` | curl 拡張の HTTP リクエストをスパンにする ([HTTP リクエスト (curl)](#http-リクエスト-curl)) |
+| `-libcurl` | (自動検出) | curl 拡張がリンクしている libcurl.so のパス |
+| `-curl-raw-url` | `false` | URL のクエリの値をそのまま送る。既定では `REDACTED` に置き換える |
 | `-otlp-protocol` | `grpc` | `grpc` / `http` / `stdout` |
 | `-otlp-endpoint` | (空) | `host:port` か `https://host/path` 形式の URL。URL なら TLS はスキームで決まり、http ではパスがそのまま使われる。空なら `OTEL_EXPORTER_OTLP_*` 環境変数に従う |
 | `-otlp-insecure` | `true` | `host:port` 指定時に TLS を使わない。リモートに送るときは `-otlp-insecure=false` |
@@ -333,6 +339,55 @@ memcached 拡張は libmemcached の上に作られていて、libmemcached の 
 - 動作確認は x86_64 の libmemcached 1.0.18 (Ubuntu 22.04 の libmemcached11) と
   memcached 拡張 3.1.5 で行っています。
 
+## HTTP リクエスト (curl)
+
+`-trace-curl` を指定すると、curl 拡張が libcurl で送った HTTP リクエストを、発行元の
+PHP 関数の子スパン (span kind `CLIENT`) として送ります。Guzzle や Laravel の HTTP
+クライアント (`Http::get`, `Http::pool`) も curl 拡張を使うので対象になります。
+
+```sh
+sudo ./build/php-ebpf-tracer -binary /usr/sbin/php-fpm8.1 -trace-curl
+```
+
+libcurl の API は公開シンボルなので、起動時に libcurl.so (`/usr/lib/*-linux-gnu/libcurl.so.*` など)
+を探して uprobe を張ります。Debian / Ubuntu の libcurl-gnutls は curl 拡張が使わないので
+対象外です。見つからない、または複数ある場合は `-libcurl` でパスを指定してください。
+
+| 計測区間 | 対象 |
+| --- | --- |
+| `curl_easy_perform` の入口〜戻り | `curl_exec`、Guzzle の同期リクエスト |
+| `curl_multi_add_handle` の入口〜そのハンドルの完了を返した `curl_multi_info_read` の戻り | `curl_multi_exec`、Guzzle の非同期リクエスト、`Http::pool` |
+
+URL とメソッドは `curl_easy_setopt` (`CURLOPT_URL`, `CURLOPT_CUSTOMREQUEST`, `CURLOPT_POST`,
+`CURLOPT_NOBODY` など) からハンドルごとに覚えておき、libcurl と同じ規則でメソッドを決めます。
+
+付ける属性 (OTel の HTTP クライアントの規約):
+
+| 属性 | 内容 |
+| --- | --- |
+| `http.request.method` | メソッド。規約にないもの (`PROPFIND` など) は `_OTHER` にし、`http.request.method_original` に元の値を入れる |
+| `url.full` | URL。認証情報は常に `REDACTED` に置き換え、クエリの値も既定で置き換える (`-curl-raw-url` で無効) |
+| `url.scheme` / `server.address` / `server.port` | URL から。スキームのない URL は libcurl と同じく http とみなす |
+| `http.response.status_code` | レスポンスのステータス (下記の条件のとき) |
+| `error.type` | 失敗したとき。libcurl のエラー (`CURLE_OPERATION_TIMEDOUT` など) か、400 以上のステータス |
+| `php.curl.multi` | `curl_multi_exec` 経由のとき `true` |
+| `php.http.url.truncated` | URL が 511 バイトを超えて切れたとき `true` |
+
+- スパン名は `GET api.example.com` のように、メソッドに宛先のホストを付けます
+  (規約はメソッドだけですが、トレース上で宛先がわかるようにしています)。
+- libcurl のエラーと 400 以上のステータスはステータスが Error になります。
+- **ステータスは PHP が `curl_getinfo` で読んだときだけ取れます。** レスポンスのステータスは
+  libcurl の内部構造にしかなく、公開 API で取れるのは `curl_easy_getinfo` だけだからです。
+  Laravel の HTTP クライアントは毎回読むので取れますが、素の Guzzle は `on_stats` オプションを
+  渡すかエラーになったときしか読まず、成功したリクエストにはステータスが付きません。
+  読まれなかったリクエストは、ハンドルの再利用・`curl_reset`・解放のときに送ります。
+- `curl_multi_exec` のリクエストは、PHP が `curl_multi_info_read` で完了を受け取った時点を
+  終わりとするので、実際の完了より少し遅くなります。
+- HTTP のスパンは `-min-span` の対象外ですが、`-max-spans` には数えます。
+- `file_get_contents('https://...')` などの PHP のストリームは libcurl を使わないので対象外です。
+- 動作確認は x86_64 の libcurl 7.81.0 (Ubuntu 22.04 の libcurl4)、PHP 8.1、Guzzle 7、
+  Laravel 10 で行っています。
+
 ## 送信判定 (テールサンプリング) の仕組み
 
 1. `request__startup` でカーネルが trace id / root span id を採番し、
@@ -417,7 +472,9 @@ internal/bpftracer/     libbpfgo でのロード・アタッチ・ポーリン�
 internal/pipeline/      リクエスト単位のバッファリングと閾値判定
 internal/otelexport/    OTel スパン組み立てと OTLP 送信
 internal/mysqlnd/       mysqlnd のメソッドテーブルから uprobe の位置を求める (cgo なし)
-internal/libmemcached/  libmemcached の公開シンボルから uprobe の位置を求める (cgo なし)
+internal/elfsym/        共有ライブラリの公開シンボルから uprobe の位置を求める (cgo なし)
+internal/libmemcached/  memcached のプローブを張る libmemcached の関数
+internal/libcurl/       HTTP のプローブを張る libcurl の関数
 internal/monoclock/     CLOCK_MONOTONIC → 壁時計の変換
 cmd/php-ebpf-tracer/    CLI
 docker/                 PHP (dtrace 有効) とトレーサのイメージ、静的リリースビルド (release.Dockerfile)

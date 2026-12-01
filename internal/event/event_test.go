@@ -186,3 +186,36 @@ func TestDecodeMemcachedEvent(t *testing.T) {
 		t.Error("short memcached record accepted")
 	}
 }
+
+func TestDecodeHTTPEvent(t *testing.T) {
+	raw := buildRecord(sizeHTTPEvent, TypeHTTP)
+	binary.LittleEndian.PutUint32(raw[offHTTPResult:], 28)
+	binary.LittleEndian.PutUint16(raw[offHTTPStatus:], 503)
+	raw[offHTTPMethod] = HTTPPost
+	raw[offHTTPFlags] = HTTPFlagURLTruncated | HTTPFlagMulti
+	binary.LittleEndian.PutUint32(raw[offHTTPDepth:], 9)
+	putCStr(raw, offHTTPCustom, "PATCH")
+	// A URL that fills its buffer has no terminator.
+	url := make([]byte, MaxHTTPURLLen)
+	for i := range url {
+		url[i] = 'u'
+	}
+	copy(raw[offHTTPURL:], url)
+
+	var ev Event
+	if err := ev.Decode(raw); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.HTTPResult != 28 || ev.HTTPStatus != 503 || ev.HTTPMethod != HTTPPost || ev.Depth != 9 {
+		t.Errorf("fields = result %d status %d method %d depth %d", ev.HTTPResult, ev.HTTPStatus, ev.HTTPMethod, ev.Depth)
+	}
+	if ev.HTTPFlags != HTTPFlagURLTruncated|HTTPFlagMulti || ev.HTTPCustomMethod != "PATCH" {
+		t.Errorf("flags %#x custom %q", ev.HTTPFlags, ev.HTTPCustomMethod)
+	}
+	if len(ev.HTTPURL) != MaxHTTPURLLen {
+		t.Errorf("len(HTTPURL) = %d", len(ev.HTTPURL))
+	}
+	if err := ev.Decode(raw[:sizeHTTPEvent-1]); err == nil {
+		t.Error("short HTTP record accepted")
+	}
+}

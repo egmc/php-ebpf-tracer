@@ -16,6 +16,7 @@ const (
 	TypeFunc      uint8 = 3
 	TypeQuery     uint8 = 4
 	TypeMemcached uint8 = 5
+	TypeHTTP      uint8 = 6
 )
 
 // Query kinds, mirroring enum php_query_kind in bpf/php_tracer.h.
@@ -40,6 +41,20 @@ const (
 	MemcachedTouch     uint8 = 11
 )
 
+// HTTP methods, mirroring enum php_http_method in bpf/php_tracer.h.
+const (
+	HTTPGet  uint8 = 1
+	HTTPPost uint8 = 2
+	HTTPPut  uint8 = 3
+	HTTPHead uint8 = 4
+)
+
+// HTTP flags, mirroring PHP_HTTP_F_* in bpf/php_tracer.h.
+const (
+	HTTPFlagURLTruncated uint8 = 0x01
+	HTTPFlagMulti        uint8 = 0x02
+)
+
 // Header flags, mirroring PHP_EV_F_* in bpf/php_tracer.h.
 const (
 	FlagTruncated uint8 = 0x01
@@ -54,12 +69,17 @@ const (
 	sizeReqEvent   = 344
 	sizeQueryEvent = 1112
 	sizeMCEvent    = 352
+	sizeHTTPEvent  = 608
 
 	// MaxQueryLen is the SQL buffer in a query record, NUL included.
 	MaxQueryLen = 1024
 	// MaxMemcachedKeyLen is the key buffer in a memcached record, NUL
 	// included.
 	MaxMemcachedKeyLen = 256
+	// MaxHTTPURLLen and MaxHTTPMethodLen are the URL and custom method
+	// buffers in an HTTP record, NUL included.
+	MaxHTTPURLLen    = 512
+	MaxHTTPMethodLen = 16
 )
 
 // Field offsets within a record.
@@ -103,6 +123,14 @@ const (
 	offMCHits     = 80
 	offMCValueLen = 88
 	offMCKey      = 96
+
+	offHTTPResult = 64
+	offHTTPStatus = 68
+	offHTTPMethod = 70
+	offHTTPFlags  = 71
+	offHTTPDepth  = 72
+	offHTTPCustom = 80
+	offHTTPURL    = 96
 )
 
 // Event is the decoded form of a single ring buffer record. One Go struct
@@ -161,6 +189,18 @@ type Event struct {
 	MCHits uint32
 	// MCValueLen is the payload sent, or for a get received, in bytes.
 	MCValueLen uint64
+
+	// TypeHTTP only.
+	// HTTPResult is the CURLcode of the transfer, HTTPStatus the response
+	// status, 0 when PHP did not read it.
+	HTTPResult uint32
+	HTTPStatus uint16
+	// HTTPMethod is set from the options, HTTPCustomMethod from
+	// CURLOPT_CUSTOMREQUEST, which libcurl sends instead when set.
+	HTTPMethod       uint8
+	HTTPCustomMethod string
+	HTTPFlags        uint8
+	HTTPURL          string
 
 	// Set for request and function events.
 	File string
@@ -245,6 +285,18 @@ func (e *Event) Decode(raw []byte) error {
 		key := raw[offMCKey:sizeMCEvent]
 		key = key[:min(int(e.MCKeyLen), MaxMemcachedKeyLen-1)]
 		e.MCKey = cstr(key)
+
+	case TypeHTTP:
+		if len(raw) < sizeHTTPEvent {
+			return fmt.Errorf("short HTTP record: %d bytes, want %d", len(raw), sizeHTTPEvent)
+		}
+		e.HTTPResult = binary.LittleEndian.Uint32(raw[offHTTPResult:])
+		e.HTTPStatus = binary.LittleEndian.Uint16(raw[offHTTPStatus:])
+		e.HTTPMethod = raw[offHTTPMethod]
+		e.HTTPFlags = raw[offHTTPFlags]
+		e.Depth = binary.LittleEndian.Uint32(raw[offHTTPDepth:])
+		e.HTTPCustomMethod = cstr(raw[offHTTPCustom:offHTTPURL])
+		e.HTTPURL = cstr(raw[offHTTPURL:sizeHTTPEvent])
 
 	default:
 		return fmt.Errorf("unknown event type %d", e.Type)

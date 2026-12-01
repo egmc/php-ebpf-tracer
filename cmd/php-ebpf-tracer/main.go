@@ -22,7 +22,9 @@ import (
 
 	"github.com/egmc/php-ebpf-tracer/internal/bpfobj"
 	"github.com/egmc/php-ebpf-tracer/internal/bpftracer"
+	"github.com/egmc/php-ebpf-tracer/internal/elfsym"
 	"github.com/egmc/php-ebpf-tracer/internal/event"
+	"github.com/egmc/php-ebpf-tracer/internal/libcurl"
 	"github.com/egmc/php-ebpf-tracer/internal/libmemcached"
 	"github.com/egmc/php-ebpf-tracer/internal/monoclock"
 	"github.com/egmc/php-ebpf-tracer/internal/mysqlnd"
@@ -82,6 +84,10 @@ type options struct {
 
 	traceMemcached bool
 	libmemcached   string
+
+	traceCurl bool
+	libcurl   string
+	rawURLs   bool
 
 	minDuration   time.Duration
 	minSpan       time.Duration
@@ -153,6 +159,14 @@ func parseFlags() *options {
 			"using uprobes on libmemcached")
 	flag.StringVar(&o.libmemcached, "libmemcached", "",
 		"libmemcached.so the PHP memcached extension is linked against (default: found automatically)")
+
+	flag.BoolVar(&o.traceCurl, "trace-curl", false,
+		"report HTTP requests of the PHP curl extension (curl_exec, curl_multi_exec, Guzzle...) as spans, "+
+			"with their method, URL and status, using uprobes on libcurl")
+	flag.StringVar(&o.libcurl, "libcurl", "",
+		"libcurl.so the PHP curl extension is linked against (default: found automatically)")
+	flag.BoolVar(&o.rawURLs, "curl-raw-url", false,
+		"export URLs with their query values; by default they are replaced with REDACTED")
 
 	flag.DurationVar(&o.minDuration, "min-duration", 100*time.Millisecond,
 		"export a trace only when request__shutdown minus request__startup is at least this long (0 = export everything)")
@@ -271,6 +285,7 @@ func run() error {
 		ResourceAttributes: o.resourceAttrs,
 		QueueSize:          o.queueSize,
 		RawQueries:         o.rawQueries,
+		RawURLs:            o.rawURLs,
 		Clock:              clock,
 		Logger:             log,
 	})
@@ -292,9 +307,16 @@ func run() error {
 		}
 	}
 
-	var memcached *libmemcached.Offsets
+	var memcached, curl *elfsym.Offsets
 	if o.traceMemcached {
-		if memcached, err = resolveMemcached(o); err != nil {
+		if memcached, err = resolveLibrary("-trace-memcached", "-libmemcached", o.libmemcached,
+			libmemcached.Find, libmemcached.Resolve); err != nil {
+			return err
+		}
+	}
+	if o.traceCurl {
+		if curl, err = resolveLibrary("-trace-curl", "-libcurl", o.libcurl,
+			libcurl.Find, libcurl.Resolve); err != nil {
 			return err
 		}
 	}
@@ -312,6 +334,7 @@ func run() error {
 		IncludePaths:    o.includePaths,
 		MySQL:           mysql,
 		Memcached:       memcached,
+		Curl:            curl,
 		Logger:          log,
 	})
 	if err != nil {
@@ -338,7 +361,8 @@ func run() error {
 		"functions", o.traceFunctions,
 		"include_paths", o.includePaths.String(),
 		"mysql", mysqlPath(mysql),
-		"memcached", memcachedPath(memcached),
+		"memcached", libraryPath(memcached),
+		"curl", libraryPath(curl),
 		"max_depth", o.maxDepth,
 		"min_duration", o.minDuration,
 		"otlp", o.otlpProtocol,
@@ -434,6 +458,7 @@ func loop(ctx context.Context, o *options, log *slog.Logger, tracer *bpftracer.T
 					"spans_orphaned", s.SpansOrphaned,
 					"queries", s.Queries,
 					"memcached_commands", s.MemcachedCommands,
+					"http_requests", s.HTTPRequests,
 					"in_flight", s.InFlight,
 					"attached_processes", tracer.AttachedProcesses())
 			}
@@ -466,25 +491,25 @@ func mysqlPath(o *mysqlnd.Offsets) string {
 	return o.Path
 }
 
-// resolveMemcached finds libmemcached and the functions the memcached probes
-// attach to.
-func resolveMemcached(o *options) (*libmemcached.Offsets, error) {
-	path := o.libmemcached
+// resolveLibrary finds a library, at path or else where find looks, and the
+// functions its probes attach to. trace and pathFlag name the flags in errors.
+func resolveLibrary(trace, pathFlag, path string,
+	find func() (string, error), resolve func(string) (*elfsym.Offsets, error)) (*elfsym.Offsets, error) {
 	if path == "" {
 		var err error
-		if path, err = libmemcached.Find(); err != nil {
-			return nil, fmt.Errorf("-trace-memcached: %w (use -libmemcached)", err)
+		if path, err = find(); err != nil {
+			return nil, fmt.Errorf("%s: %w (use %s)", trace, err, pathFlag)
 		}
 	}
-	offsets, err := libmemcached.Resolve(path)
+	offsets, err := resolve(path)
 	if err != nil {
-		return nil, fmt.Errorf("-trace-memcached: %w", err)
+		return nil, fmt.Errorf("%s: %w", trace, err)
 	}
 
 	return offsets, nil
 }
 
-func memcachedPath(o *libmemcached.Offsets) string {
+func libraryPath(o *elfsym.Offsets) string {
 	if o == nil {
 		return "off"
 	}

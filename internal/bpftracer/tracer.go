@@ -15,7 +15,7 @@ import (
 
 	bpf "github.com/aquasecurity/libbpfgo"
 
-	"github.com/egmc/php-ebpf-tracer/internal/libmemcached"
+	"github.com/egmc/php-ebpf-tracer/internal/elfsym"
 	"github.com/egmc/php-ebpf-tracer/internal/mysqlnd"
 )
 
@@ -94,7 +94,10 @@ type Config struct {
 	MySQL *mysqlnd.Offsets
 	// Memcached, when set, attaches uprobes to these libmemcached functions
 	// and reports each command of the PHP memcached extension as a span.
-	Memcached *libmemcached.Offsets
+	Memcached *elfsym.Offsets
+	// Curl, when set, attaches uprobes to these libcurl functions and
+	// reports each transfer of the PHP curl extension as a span.
+	Curl *elfsym.Offsets
 
 	// ProcRoot is the procfs mount used for process discovery.
 	ProcRoot string
@@ -135,8 +138,8 @@ type Tracer struct {
 	// links is keyed by the pid the probes were attached with; AttachAllPIDs
 	// for a global attach.
 	links map[int][]*bpf.BPFLink
-	// uprobeLinks are the mysqlnd and libmemcached uprobes. They are
-	// attached once for every process, so Rescan leaves them alone.
+	// uprobeLinks are the mysqlnd, libmemcached and libcurl uprobes. They
+	// are attached once for every process, so Rescan leaves them alone.
 	uprobeLinks []*bpf.BPFLink
 	// scanning is set when per-process discovery is in use.
 	scanning bool
@@ -219,7 +222,10 @@ func (t *Tracer) load() error {
 	if err := t.attachQueries(); err != nil {
 		return err
 	}
-	if err := t.attachMemcached(); err != nil {
+	if err := t.attachLibrary("libmemcached", t.cfg.Memcached); err != nil {
+		return err
+	}
+	if err := t.attachLibrary("libcurl", t.cfg.Curl); err != nil {
 		return err
 	}
 
@@ -412,9 +418,9 @@ func (t *Tracer) attachQueries() error {
 	return nil
 }
 
-// attachMemcached puts uprobes on libmemcached, like attachQueries.
-func (t *Tracer) attachMemcached() error {
-	m := t.cfg.Memcached
+// attachLibrary puts uprobes on the functions of a library found by elfsym,
+// like attachQueries.
+func (t *Tracer) attachLibrary(name string, m *elfsym.Offsets) error {
 	if m == nil {
 		return nil
 	}
@@ -434,7 +440,7 @@ func (t *Tracer) attachMemcached() error {
 			n++
 		}
 	}
-	t.log.Debug("attached libmemcached uprobes", "path", m.Path, "links", n)
+	t.log.Debug("attached uprobes", "library", name, "path", m.Path, "links", n)
 
 	return nil
 }

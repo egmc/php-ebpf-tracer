@@ -38,6 +38,7 @@ enum php_event_type {
 	PHP_EV_FUNC      = 3,
 	PHP_EV_QUERY     = 4,
 	PHP_EV_MEMCACHED = 5,
+	PHP_EV_HTTP      = 6,
 };
 
 /* php_query_event.kind */
@@ -68,6 +69,23 @@ enum php_mc_cmd {
 #define MAX_MC_KEY_LEN  256
 _Static_assert((MAX_MC_KEY_LEN & (MAX_MC_KEY_LEN - 1)) == 0,
 	       "MAX_MC_KEY_LEN must be a power of two");
+
+/* php_http_event.method: the method libcurl derives from the options, unless
+ * CURLOPT_CUSTOMREQUEST names one. */
+enum php_http_method {
+	PHP_HTTP_GET  = 1,
+	PHP_HTTP_POST = 2,
+	PHP_HTTP_PUT  = 3,
+	PHP_HTTP_HEAD = 4,
+};
+
+/* Bytes of the URL and of a custom request method copied, NUL included. */
+#define MAX_HTTP_URL_LEN    512
+#define MAX_HTTP_METHOD_LEN 16
+
+/* php_http_event.flags */
+#define PHP_HTTP_F_URL_TRUNCATED 0x01 /* the URL is longer than url[] */
+#define PHP_HTTP_F_MULTI         0x02 /* run through a curl_multi handle */
 
 /* Include paths: when any are set, only functions defined in a file starting
  * with one of up to MAX_INCLUDE_PATHS prefixes produce a span. Patterns are
@@ -140,6 +158,19 @@ struct php_memcached_event {
 	__u32 pad1;
 	__u64 value_len; /* payload bytes sent, or for PHP_MC_GET received */
 	char  key[MAX_MC_KEY_LEN]; /* first key of a multi get */
+};
+
+/* 608 bytes */
+struct php_http_event {
+	struct php_ev_hdr hdr;
+	__u32 result;    /* CURLcode of the transfer */
+	__u16 status;    /* HTTP status read through curl_easy_getinfo; 0 if PHP did not */
+	__u8  method;    /* enum php_http_method */
+	__u8  flags;     /* PHP_HTTP_F_* */
+	__u32 depth;     /* PHP call depth the transfer was started at */
+	__u32 pad0;
+	char  custom_method[MAX_HTTP_METHOD_LEN]; /* CURLOPT_CUSTOMREQUEST */
+	char  url[MAX_HTTP_URL_LEN];              /* CURLOPT_URL */
 };
 
 #endif /* __PHP_TRACER_H */

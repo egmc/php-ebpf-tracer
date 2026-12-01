@@ -435,3 +435,85 @@ func TestExportMemcachedSpans(t *testing.T) {
 		t.Errorf("miss has error status")
 	}
 }
+
+func TestExportHTTPSpans(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		ctx := context.Background()
+		sink := tracetest.NewInMemoryExporter()
+
+		exp, err := newWith(ctx, Config{ServiceName: "php-test", RawURLs: raw}, sink)
+		if err != nil {
+			t.Fatalf("newWith: %v", err)
+		}
+		t.Cleanup(func() { _ = exp.Shutdown(ctx) })
+
+		const rootID = uint64(0x10)
+		exp.Export(&pipeline.Request{
+			TraceIDHi: 1, TraceIDLo: 2, RootSpanID: rootID,
+			StartNS: 1_000, EndNS: 9_000, URI: "/", Method: "GET",
+			Spans: []pipeline.Span{
+				{SpanID: 0x30, ParentID: rootID, StartNS: 2_000, EndNS: 3_000, Depth: 6,
+					HTTP: &pipeline.HTTPRequest{Method: "GET", Status: 200,
+						URL: "https://user:pw@api.example.com/v1/items?token=abc&flag"}},
+				{SpanID: 0x40, ParentID: rootID, StartNS: 4_000, EndNS: 5_000,
+					HTTP: &pipeline.HTTPRequest{Method: "PROPFIND", Status: 503, Multi: true,
+						URL: "dav.example.com:8080/x"}},
+				{SpanID: 0x50, ParentID: rootID, StartNS: 6_000, EndNS: 7_000,
+					HTTP: &pipeline.HTTPRequest{Method: "POST", Result: 28, URLTruncated: true,
+						URL: "http://slow.example.com/"}},
+			},
+		})
+		if err := exp.ForceFlush(ctx); err != nil {
+			t.Fatalf("ForceFlush: %v", err)
+		}
+
+		byID := map[string]tracetest.SpanStub{}
+		for _, s := range sink.GetSpans() {
+			byID[s.SpanContext.SpanID().String()] = s
+		}
+		get, other, timeout := byID["0000000000000030"], byID["0000000000000040"], byID["0000000000000050"]
+
+		if get.Name != "GET api.example.com" || get.SpanKind.String() != "client" {
+			t.Errorf("get: name %q kind %s", get.Name, get.SpanKind)
+		}
+		wantURL := "https://REDACTED:REDACTED@api.example.com/v1/items?token=REDACTED&flag"
+		if raw {
+			wantURL = "https://REDACTED:REDACTED@api.example.com/v1/items?token=abc&flag"
+		}
+		for k, want := range map[string]string{
+			"http.request.method":       "GET",
+			"url.full":                  wantURL,
+			"url.scheme":                "https",
+			"server.address":            "api.example.com",
+			"server.port":               "443",
+			"http.response.status_code": "200",
+			"php.call.depth":            "6",
+		} {
+			if got := attrMap(get)[k]; got != want {
+				t.Errorf("raw=%v: get %s = %q, want %q", raw, k, got, want)
+			}
+		}
+		if get.Status.Code.String() == "Error" || attrMap(get)["error.type"] != "" {
+			t.Error("a 200 is reported as an error")
+		}
+
+		oa := attrMap(other)
+		if other.Name != "PROPFIND dav.example.com" || oa["http.request.method"] != "_OTHER" ||
+			oa["http.request.method_original"] != "PROPFIND" || oa["server.port"] != "8080" ||
+			oa["url.scheme"] != "http" || oa["php.curl.multi"] != "true" || oa["error.type"] != "503" {
+			t.Errorf("other: name %q attrs %v", other.Name, oa)
+		}
+		if other.Status.Code.String() != "Error" {
+			t.Errorf("503 status = %s, want Error", other.Status.Code)
+		}
+
+		ta := attrMap(timeout)
+		if ta["error.type"] != "CURLE_OPERATION_TIMEDOUT" || ta["php.http.url.truncated"] != "true" ||
+			ta["http.response.status_code"] != "" {
+			t.Errorf("timeout attrs = %v", ta)
+		}
+		if timeout.Status.Description != "CURLE_OPERATION_TIMEDOUT" {
+			t.Errorf("timeout status = %+v", timeout.Status)
+		}
+	}
+}

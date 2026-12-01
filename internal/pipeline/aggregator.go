@@ -56,6 +56,7 @@ type Stats struct {
 	SpansDroppedCap   uint64
 	SpansOrphaned     uint64
 	Queries           uint64 // query spans buffered, included in SpansBuffered
+	MemcachedCommands uint64 // memcached spans buffered, included in SpansBuffered
 	InFlight          int
 }
 
@@ -105,6 +106,8 @@ func (a *Aggregator) Handle(ev *event.Event, now time.Time) {
 		a.onFunction(ev, now)
 	case event.TypeQuery:
 		a.onQuery(ev, now)
+	case event.TypeMemcached:
+		a.onMemcached(ev, now)
 	case event.TypeReqEnd:
 		a.onRequestEnd(ev)
 	}
@@ -237,6 +240,52 @@ func (a *Aggregator) onQuery(ev *event.Event, now time.Time) {
 	})
 	a.stats.SpansBuffered++
 	a.stats.Queries++
+}
+
+// memcachedCommands names enum php_mc_cmd.
+var memcachedCommands = map[uint8]string{
+	event.MemcachedSet:       "set",
+	event.MemcachedAdd:       "add",
+	event.MemcachedReplace:   "replace",
+	event.MemcachedAppend:    "append",
+	event.MemcachedPrepend:   "prepend",
+	event.MemcachedCas:       "cas",
+	event.MemcachedGet:       "get",
+	event.MemcachedDelete:    "delete",
+	event.MemcachedIncrement: "increment",
+	event.MemcachedDecrement: "decrement",
+	event.MemcachedTouch:     "touch",
+}
+
+// onMemcached turns a libmemcached command into a span. Like queries, these
+// are not subject to MinSpanDuration but count towards MaxSpansPerRequest.
+func (a *Aggregator) onMemcached(ev *event.Event, now time.Time) {
+	cmd, ok := memcachedCommands[ev.MCCommand]
+	if !ok {
+		return
+	}
+	r := a.request(ev, now)
+	if r == nil || !a.admit(r) {
+		return
+	}
+	r.Spans = append(r.Spans, Span{
+		SpanID:   ev.SpanID,
+		ParentID: ev.ParentSpanID,
+		Depth:    ev.Depth,
+		StartNS:  ev.TsStart,
+		EndNS:    ev.TsEnd,
+		Memcached: &MemcachedCommand{
+			Command:      cmd,
+			Key:          ev.MCKey,
+			KeyTruncated: int(ev.MCKeyLen) > len(ev.MCKey),
+			Keys:         ev.MCKeys,
+			Hits:         ev.MCHits,
+			ValueLength:  ev.MCValueLen,
+			Return:       ev.MCReturn,
+		},
+	})
+	a.stats.SpansBuffered++
+	a.stats.MemcachedCommands++
 }
 
 // maxDropped bounds how many dropped span ids one request remembers for

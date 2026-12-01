@@ -15,6 +15,7 @@ import (
 
 	bpf "github.com/aquasecurity/libbpfgo"
 
+	"github.com/egmc/php-ebpf-tracer/internal/libmemcached"
 	"github.com/egmc/php-ebpf-tracer/internal/mysqlnd"
 )
 
@@ -91,6 +92,9 @@ type Config struct {
 	// MySQL, when set, attaches uprobes to these mysqlnd functions and
 	// reports each query as a span under the PHP frame that issued it.
 	MySQL *mysqlnd.Offsets
+	// Memcached, when set, attaches uprobes to these libmemcached functions
+	// and reports each command of the PHP memcached extension as a span.
+	Memcached *libmemcached.Offsets
 
 	// ProcRoot is the procfs mount used for process discovery.
 	ProcRoot string
@@ -131,9 +135,9 @@ type Tracer struct {
 	// links is keyed by the pid the probes were attached with; AttachAllPIDs
 	// for a global attach.
 	links map[int][]*bpf.BPFLink
-	// queryLinks are the mysqlnd uprobes. They are attached once for every
-	// process, so Rescan leaves them alone.
-	queryLinks []*bpf.BPFLink
+	// uprobeLinks are the mysqlnd and libmemcached uprobes. They are
+	// attached once for every process, so Rescan leaves them alone.
+	uprobeLinks []*bpf.BPFLink
 	// scanning is set when per-process discovery is in use.
 	scanning bool
 	closed   bool
@@ -213,6 +217,9 @@ func (t *Tracer) load() error {
 		return err
 	}
 	if err := t.attachQueries(); err != nil {
+		return err
+	}
+	if err := t.attachMemcached(); err != nil {
 		return err
 	}
 
@@ -382,11 +389,7 @@ func (t *Tracer) attachQueries() error {
 	if m == nil {
 		return nil
 	}
-	pid := AttachAllPIDs
-	if t.cfg.PID > 0 {
-		pid = t.cfg.PID
-	}
-
+	var n int
 	for _, p := range []struct {
 		prog   string
 		offset uint64
@@ -399,21 +402,64 @@ func (t *Tracer) attachQueries() error {
 		{"uretprobe_stmt_execute", m.StmtExecute, true},
 		{"uretprobe_read_result_header", m.ReadResultHeader, true},
 	} {
-		prog, err := t.module.GetProgram(p.prog)
-		if err != nil {
-			return fmt.Errorf("find BPF program %s: %w", p.prog, err)
+		if err := t.attachUprobe(p.prog, m.Path, p.offset, p.ret); err != nil {
+			return err
 		}
-		attach := prog.AttachUprobe
-		if p.ret {
-			attach = prog.AttachURetprobe
-		}
-		link, err := attach(pid, m.Path, p.offset)
-		if err != nil {
-			return fmt.Errorf("attach %s to %s+%#x: %w", p.prog, m.Path, p.offset, err)
-		}
-		t.queryLinks = append(t.queryLinks, link)
+		n++
 	}
-	t.log.Debug("attached mysqlnd uprobes", "path", m.Path, "links", len(t.queryLinks))
+	t.log.Debug("attached mysqlnd uprobes", "path", m.Path, "links", n)
+
+	return nil
+}
+
+// attachMemcached puts uprobes on libmemcached, like attachQueries.
+func (t *Tracer) attachMemcached() error {
+	m := t.cfg.Memcached
+	if m == nil {
+		return nil
+	}
+
+	var n int
+	for _, p := range m.Probes {
+		for _, a := range []struct {
+			prog string
+			ret  bool
+		}{{p.Entry, false}, {p.Return, true}} {
+			if a.prog == "" {
+				continue
+			}
+			if err := t.attachUprobe(a.prog, m.Path, p.Offset, a.ret); err != nil {
+				return fmt.Errorf("%s: %w", p.Symbol, err)
+			}
+			n++
+		}
+	}
+	t.log.Debug("attached libmemcached uprobes", "path", m.Path, "links", n)
+
+	return nil
+}
+
+// attachUprobe attaches prog to the function at offset in path, for every
+// process or the one configured.
+func (t *Tracer) attachUprobe(name, path string, offset uint64, ret bool) error {
+	pid := AttachAllPIDs
+	if t.cfg.PID > 0 {
+		pid = t.cfg.PID
+	}
+
+	prog, err := t.module.GetProgram(name)
+	if err != nil {
+		return fmt.Errorf("find BPF program %s: %w", name, err)
+	}
+	attach := prog.AttachUprobe
+	if ret {
+		attach = prog.AttachURetprobe
+	}
+	link, err := attach(pid, path, offset)
+	if err != nil {
+		return fmt.Errorf("attach %s to %s+%#x: %w", name, path, offset, err)
+	}
+	t.uprobeLinks = append(t.uprobeLinks, link)
 
 	return nil
 }
@@ -545,8 +591,8 @@ func (t *Tracer) releaseUnstarted() {
 	for pid := range t.links {
 		t.destroyLinksFor(pid)
 	}
-	destroyLinks(t.log, t.queryLinks)
-	t.queryLinks = nil
+	destroyLinks(t.log, t.uprobeLinks)
+	t.uprobeLinks = nil
 	if t.module != nil {
 		t.module.Close()
 		t.module = nil

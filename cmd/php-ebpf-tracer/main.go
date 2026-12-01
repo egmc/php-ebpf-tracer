@@ -23,6 +23,7 @@ import (
 	"github.com/egmc/php-ebpf-tracer/internal/bpfobj"
 	"github.com/egmc/php-ebpf-tracer/internal/bpftracer"
 	"github.com/egmc/php-ebpf-tracer/internal/event"
+	"github.com/egmc/php-ebpf-tracer/internal/libmemcached"
 	"github.com/egmc/php-ebpf-tracer/internal/monoclock"
 	"github.com/egmc/php-ebpf-tracer/internal/mysqlnd"
 	"github.com/egmc/php-ebpf-tracer/internal/otelexport"
@@ -78,6 +79,9 @@ type options struct {
 	traceMySQL bool
 	mysqlnd    string
 	rawQueries bool
+
+	traceMemcached bool
+	libmemcached   string
 
 	minDuration   time.Duration
 	minSpan       time.Duration
@@ -143,6 +147,12 @@ func parseFlags() *options {
 		"mysqlnd.so, or the PHP binary when mysqlnd is built in (default: found automatically)")
 	flag.BoolVar(&o.rawQueries, "mysql-raw-query", false,
 		"export SQL as issued; by default string and numeric literals are replaced with ?")
+
+	flag.BoolVar(&o.traceMemcached, "trace-memcached", false,
+		"report the commands of the PHP memcached extension as spans, with their key and payload length, "+
+			"using uprobes on libmemcached")
+	flag.StringVar(&o.libmemcached, "libmemcached", "",
+		"libmemcached.so the PHP memcached extension is linked against (default: found automatically)")
 
 	flag.DurationVar(&o.minDuration, "min-duration", 100*time.Millisecond,
 		"export a trace only when request__shutdown minus request__startup is at least this long (0 = export everything)")
@@ -282,6 +292,13 @@ func run() error {
 		}
 	}
 
+	var memcached *libmemcached.Offsets
+	if o.traceMemcached {
+		if memcached, err = resolveMemcached(o); err != nil {
+			return err
+		}
+	}
+
 	tracer, err := bpftracer.New(bpftracer.Config{
 		Object:          bpfobj.Object,
 		ObjectPath:      o.bpfObject,
@@ -294,6 +311,7 @@ func run() error {
 		MinFuncDuration: o.bpfMinFunc,
 		IncludePaths:    o.includePaths,
 		MySQL:           mysql,
+		Memcached:       memcached,
 		Logger:          log,
 	})
 	if err != nil {
@@ -320,6 +338,7 @@ func run() error {
 		"functions", o.traceFunctions,
 		"include_paths", o.includePaths.String(),
 		"mysql", mysqlPath(mysql),
+		"memcached", memcachedPath(memcached),
 		"max_depth", o.maxDepth,
 		"min_duration", o.minDuration,
 		"otlp", o.otlpProtocol,
@@ -414,6 +433,7 @@ func loop(ctx context.Context, o *options, log *slog.Logger, tracer *bpftracer.T
 					"spans_dropped_cap", s.SpansDroppedCap,
 					"spans_orphaned", s.SpansOrphaned,
 					"queries", s.Queries,
+					"memcached_commands", s.MemcachedCommands,
 					"in_flight", s.InFlight,
 					"attached_processes", tracer.AttachedProcesses())
 			}
@@ -439,6 +459,32 @@ func resolveMySQL(o *options) (*mysqlnd.Offsets, error) {
 }
 
 func mysqlPath(o *mysqlnd.Offsets) string {
+	if o == nil {
+		return "off"
+	}
+
+	return o.Path
+}
+
+// resolveMemcached finds libmemcached and the functions the memcached probes
+// attach to.
+func resolveMemcached(o *options) (*libmemcached.Offsets, error) {
+	path := o.libmemcached
+	if path == "" {
+		var err error
+		if path, err = libmemcached.Find(); err != nil {
+			return nil, fmt.Errorf("-trace-memcached: %w (use -libmemcached)", err)
+		}
+	}
+	offsets, err := libmemcached.Resolve(path)
+	if err != nil {
+		return nil, fmt.Errorf("-trace-memcached: %w", err)
+	}
+
+	return offsets, nil
+}
+
+func memcachedPath(o *libmemcached.Offsets) string {
 	if o == nil {
 		return "off"
 	}

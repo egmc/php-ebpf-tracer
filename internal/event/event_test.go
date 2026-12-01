@@ -155,3 +155,34 @@ func TestDecodeQueryEventStopsAtQueryLen(t *testing.T) {
 		t.Errorf("Query = %q, want SELECT", ev.Query)
 	}
 }
+
+func TestDecodeMemcachedEvent(t *testing.T) {
+	raw := buildRecord(sizeMCEvent, TypeMemcached)
+	raw[offMCCmd] = MemcachedGet
+	binary.LittleEndian.PutUint16(raw[offMCRC:], 16)
+	binary.LittleEndian.PutUint32(raw[offMCDepth:], 5)
+	binary.LittleEndian.PutUint32(raw[offMCKeyLen:], 8)
+	binary.LittleEndian.PutUint32(raw[offMCNKeys:], 3)
+	binary.LittleEndian.PutUint32(raw[offMCHits:], 2)
+	binary.LittleEndian.PutUint64(raw[offMCValueLen:], 1<<33)
+	// The key is length delimited: what follows it is not part of it.
+	copy(raw[offMCKey:], "user:42\x00junk")
+	raw[offMCKey+7] = ':'
+
+	var ev Event
+	if err := ev.Decode(raw); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.MCCommand != MemcachedGet || ev.MCReturn != 16 || ev.Depth != 5 {
+		t.Errorf("fields = cmd %d rc %d depth %d", ev.MCCommand, ev.MCReturn, ev.Depth)
+	}
+	if ev.MCKey != "user:42:" || ev.MCKeyLen != 8 {
+		t.Errorf("MCKey = %q (len %d)", ev.MCKey, ev.MCKeyLen)
+	}
+	if ev.MCKeys != 3 || ev.MCHits != 2 || ev.MCValueLen != 1<<33 {
+		t.Errorf("counts = keys %d hits %d value %d", ev.MCKeys, ev.MCHits, ev.MCValueLen)
+	}
+	if err := ev.Decode(raw[:sizeMCEvent-1]); err == nil {
+		t.Error("short memcached record accepted")
+	}
+}

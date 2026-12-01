@@ -357,3 +357,81 @@ func attrMap(s tracetest.SpanStub) map[string]string {
 
 	return m
 }
+
+func TestExportMemcachedSpans(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+
+	exp, err := newWith(ctx, Config{ServiceName: "php-test"}, sink)
+	if err != nil {
+		t.Fatalf("newWith: %v", err)
+	}
+	t.Cleanup(func() { _ = exp.Shutdown(ctx) })
+
+	const rootID = uint64(0x10)
+	exp.Export(&pipeline.Request{
+		TraceIDHi: 1, TraceIDLo: 2, RootSpanID: rootID,
+		StartNS: 1_000, EndNS: 9_000, URI: "/", Method: "GET",
+		Spans: []pipeline.Span{
+			{SpanID: 0x30, ParentID: rootID, StartNS: 2_000, EndNS: 3_000, Depth: 4,
+				Memcached: &pipeline.MemcachedCommand{Command: "get", Key: "a", Keys: 2, Hits: 1,
+					ValueLength: 512, Return: 21}},
+			{SpanID: 0x40, ParentID: rootID, StartNS: 4_000, EndNS: 5_000,
+				Memcached: &pipeline.MemcachedCommand{Command: "set", Key: "b", Keys: 1,
+					ValueLength: 64, Return: 0}},
+			{SpanID: 0x50, ParentID: rootID, StartNS: 6_000, EndNS: 7_000,
+				Memcached: &pipeline.MemcachedCommand{Command: "delete", Key: "c", Keys: 1,
+					Return: 31, KeyTruncated: true}},
+			// A miss is an answer, not an error.
+			{SpanID: 0x60, ParentID: rootID, StartNS: 7_000, EndNS: 8_000,
+				Memcached: &pipeline.MemcachedCommand{Command: "get", Key: "d", Keys: 1, Return: 16}},
+		},
+	})
+	if err := exp.ForceFlush(ctx); err != nil {
+		t.Fatalf("ForceFlush: %v", err)
+	}
+
+	byID := map[string]tracetest.SpanStub{}
+	for _, s := range sink.GetSpans() {
+		byID[s.SpanContext.SpanID().String()] = s
+	}
+	get, set, del, miss := byID["0000000000000030"], byID["0000000000000040"],
+		byID["0000000000000050"], byID["0000000000000060"]
+
+	if get.Name != "memcached get" || get.SpanKind.String() != "client" {
+		t.Errorf("get: name %q kind %s", get.Name, get.SpanKind)
+	}
+	for k, want := range map[string]string{
+		"db.system.name":             "memcached",
+		"db.operation.name":          "get",
+		"db.operation.batch.size":    "2",
+		"db.response.status_code":    "END",
+		"php.memcached.key":          "a",
+		"php.memcached.key_count":    "2",
+		"php.memcached.hits":         "1",
+		"php.memcached.value_length": "512",
+		"php.call.depth":             "4",
+	} {
+		if got := attrMap(get)[k]; got != want {
+			t.Errorf("get %s = %q, want %q", k, got, want)
+		}
+	}
+
+	if a := attrMap(set); a["php.memcached.value_length"] != "64" || a["php.memcached.key"] != "b" ||
+		a["db.operation.name"] != "set" || a["php.memcached.hits"] != "" {
+		t.Errorf("set attrs = %v", a)
+	}
+	if set.Status.Code.String() == "Error" {
+		t.Error("successful set has error status")
+	}
+
+	if a := attrMap(del); a["php.memcached.key.truncated"] != "true" || a["php.memcached.value_length"] != "" {
+		t.Errorf("delete attrs = %v", a)
+	}
+	if del.Status.Code.String() != "Error" || del.Status.Description != "libmemcached returned TIMEOUT" {
+		t.Errorf("timed out delete status = %+v", del.Status)
+	}
+	if miss.Status.Code.String() == "Error" {
+		t.Errorf("miss has error status")
+	}
+}

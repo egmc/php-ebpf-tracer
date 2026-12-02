@@ -79,3 +79,25 @@ func TestResolveInstalled(t *testing.T) {
 		seen[off] = true
 	}
 }
+
+// The table sizes are what identifies a layout, so no two may share them.
+func TestLayoutsAreDistinguishable(t *testing.T) {
+	seen := map[[2]uint64]string{}
+	for _, l := range layouts {
+		key := [2]uint64{l.connDataSize, uint64(l.commandSize)}
+		if other, ok := seen[key]; ok {
+			t.Errorf("%s and %s have the same table sizes", l.name, other)
+		}
+		seen[key] = l.name
+		for _, i := range []int{l.connQuery, l.readResultHeader} {
+			if uint64(i)*8 >= l.connDataSize {
+				t.Errorf("%s: conn_data slot %d outside the table", l.name, i)
+			}
+		}
+		for _, i := range []int{l.stmtPrepare, l.stmtExecute} {
+			if i*8 >= l.commandSize {
+				t.Errorf("%s: command slot %d outside the table", l.name, i)
+			}
+		}
+	}
+}

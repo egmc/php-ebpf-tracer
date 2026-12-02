@@ -53,12 +53,20 @@ type layout struct {
 }
 
 // layouts lists the versions whose slots have been checked against
-// mysqlnd_structs.h.
+// mysqlnd_structs.h. The probed methods take the same arguments in all of
+// them.
 var layouts = []layout{
 	{
-		name:         "PHP 8.5",
+		// PHP 8.3 dropped conn_data::shutdown_server and command::shutdown
+		// (COM_SHUTDOWN); the tables are otherwise unchanged up to 8.5.
+		name:         "PHP 8.3-8.5",
 		connDataSize: 0x200, connQuery: 3, readResultHeader: 40,
 		commandSize: 0x98, stmtPrepare: 11, stmtExecute: 12,
+	},
+	{
+		name:         "PHP 8.1-8.2",
+		connDataSize: 0x208, connQuery: 3, readResultHeader: 41,
+		commandSize: 0xa0, stmtPrepare: 12, stmtExecute: 13,
 	},
 }
 

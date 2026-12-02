@@ -17,6 +17,7 @@ const (
 	TypeQuery     uint8 = 4
 	TypeMemcached uint8 = 5
 	TypeHTTP      uint8 = 6
+	TypeReqURI    uint8 = 7
 )
 
 // Query kinds, mirroring enum php_query_kind in bpf/php_tracer.h.
@@ -64,12 +65,13 @@ const (
 // ring buffer hands us so a layout drift fails loudly instead of silently
 // producing garbage spans.
 const (
-	sizeHdr        = 64
-	sizeFuncEvent  = 328
-	sizeReqEvent   = 344
-	sizeQueryEvent = 1112
-	sizeMCEvent    = 352
-	sizeHTTPEvent  = 608
+	sizeHdr         = 64
+	sizeFuncEvent   = 328
+	sizeReqEvent    = 344
+	sizeQueryEvent  = 1112
+	sizeMCEvent     = 352
+	sizeHTTPEvent   = 608
+	sizeReqURIEvent = 584
 
 	// MaxQueryLen is the SQL buffer in a query record, NUL included.
 	MaxQueryLen = 1024
@@ -80,6 +82,9 @@ const (
 	// buffers in an HTTP record, NUL included.
 	MaxHTTPURLLen    = 512
 	MaxHTTPMethodLen = 16
+	// MaxRequestURILen is the REQUEST_URI buffer in a request URI record,
+	// NUL included.
+	MaxRequestURILen = 512
 )
 
 // Field offsets within a record.
@@ -131,6 +136,9 @@ const (
 	offHTTPDepth  = 72
 	offHTTPCustom = 80
 	offHTTPURL    = 96
+
+	offReqURILen  = 64
+	offReqURIText = 72
 )
 
 // Event is the decoded form of a single ring buffer record. One Go struct
@@ -201,6 +209,11 @@ type Event struct {
 	HTTPCustomMethod string
 	HTTPFlags        uint8
 	HTTPURL          string
+
+	// TypeReqURI only. RequestURI is the REQUEST_URI server variable,
+	// possibly cut short; RequestURILen is its full length.
+	RequestURI    string
+	RequestURILen uint32
 
 	// Set for request and function events.
 	File string
@@ -297,6 +310,13 @@ func (e *Event) Decode(raw []byte) error {
 		e.Depth = binary.LittleEndian.Uint32(raw[offHTTPDepth:])
 		e.HTTPCustomMethod = cstr(raw[offHTTPCustom:offHTTPURL])
 		e.HTTPURL = cstr(raw[offHTTPURL:sizeHTTPEvent])
+
+	case TypeReqURI:
+		if len(raw) < sizeReqURIEvent {
+			return fmt.Errorf("short request URI record: %d bytes, want %d", len(raw), sizeReqURIEvent)
+		}
+		e.RequestURILen = binary.LittleEndian.Uint32(raw[offReqURILen:])
+		e.RequestURI = cstr(raw[offReqURIText:sizeReqURIEvent])
 
 	default:
 		return fmt.Errorf("unknown event type %d", e.Type)

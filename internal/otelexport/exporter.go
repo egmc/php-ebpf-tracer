@@ -72,6 +72,9 @@ type Config struct {
 	// RawURLs exports the URLs of HTTP requests with their query values. By
 	// default they are replaced with REDACTED; credentials always are.
 	RawURLs bool
+	// RawRequestQuery exports the query string of the request PHP served
+	// as received. By default its values are replaced with REDACTED.
+	RawRequestQuery bool
 
 	Clock  monoclock.Clock
 	Logger *slog.Logger
@@ -306,7 +309,7 @@ func (e *Exporter) Export(r *pipeline.Request) {
 
 	e.log.Debug("exported trace",
 		"trace_id", traceID.String(),
-		"uri", r.URI,
+		"path", r.Path(),
 		"pid", r.PID,
 		"duration", time.Duration(r.DurationNS()),
 		"spans", len(r.Spans))
@@ -321,8 +324,23 @@ func (e *Exporter) rootAttributes(r *pipeline.Request) []attribute.KeyValue {
 	if r.Method != "" {
 		attrs = append(attrs, semconv.HTTPRequestMethodKey.String(r.Method))
 	}
-	if r.URI != "" {
-		attrs = append(attrs, semconv.URLPath(r.URI))
+	if path := r.Path(); path != "" {
+		attrs = append(attrs, semconv.URLPath(path))
+	}
+	if r.RequestURI != "" {
+		if q := r.Query(); q != "" {
+			if !e.cfg.RawRequestQuery {
+				q = redactQuery(q)
+			}
+			attrs = append(attrs, semconv.URLQuery(q))
+		}
+		// What the SAPI reported, the script name under php-fpm.
+		if r.URI != "" {
+			attrs = append(attrs, attribute.String("php.sapi.request_uri", r.URI))
+		}
+		if r.RequestURITruncated {
+			attrs = append(attrs, attribute.Bool("php.request_uri.truncated", true))
+		}
 	}
 	if r.Truncated {
 		attrs = append(attrs,

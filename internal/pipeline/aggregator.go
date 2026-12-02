@@ -111,6 +111,8 @@ func (a *Aggregator) Handle(ev *event.Event, now time.Time) {
 		a.onMemcached(ev, now)
 	case event.TypeHTTP:
 		a.onHTTP(ev, now)
+	case event.TypeReqURI:
+		a.onRequestURI(ev, now)
 	case event.TypeReqEnd:
 		a.onRequestEnd(ev)
 	}
@@ -328,6 +330,17 @@ func (a *Aggregator) onHTTP(ev *event.Event, now time.Time) {
 	})
 	a.stats.SpansBuffered++
 	a.stats.HTTPRequests++
+}
+
+// onRequestURI records the REQUEST_URI of an in-flight request.
+func (a *Aggregator) onRequestURI(ev *event.Event, now time.Time) {
+	r, ok := a.reqs[ev.Key()]
+	if !ok || r.TraceIDHi != ev.TraceIDHi || r.TraceIDLo != ev.TraceIDLo {
+		return
+	}
+	a.seen[r.Key] = now
+	r.RequestURI = ev.RequestURI
+	r.RequestURITruncated = int(ev.RequestURILen) > len(ev.RequestURI)
 }
 
 // maxDropped bounds how many dropped span ids one request remembers for

@@ -219,3 +219,20 @@ func TestDecodeHTTPEvent(t *testing.T) {
 		t.Error("short HTTP record accepted")
 	}
 }
+
+func TestDecodeRequestURIEvent(t *testing.T) {
+	raw := buildRecord(sizeReqURIEvent, TypeReqURI)
+	binary.LittleEndian.PutUint32(raw[offReqURILen:], 700)
+	putCStr(raw, offReqURIText, "/todos/3/toggle?page=2")
+
+	var ev Event
+	if err := ev.Decode(raw); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if ev.RequestURI != "/todos/3/toggle?page=2" || ev.RequestURILen != 700 {
+		t.Errorf("RequestURI %q len %d", ev.RequestURI, ev.RequestURILen)
+	}
+	if err := ev.Decode(raw[:sizeReqURIEvent-1]); err == nil {
+		t.Error("short request URI record accepted")
+	}
+}

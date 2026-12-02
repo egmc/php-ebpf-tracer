@@ -39,6 +39,7 @@ enum php_event_type {
 	PHP_EV_QUERY     = 4,
 	PHP_EV_MEMCACHED = 5,
 	PHP_EV_HTTP      = 6,
+	PHP_EV_REQ_URI   = 7,
 };
 
 /* php_query_event.kind */
@@ -87,6 +88,9 @@ enum php_http_method {
 #define PHP_HTTP_F_URL_TRUNCATED 0x01 /* the URL is longer than url[] */
 #define PHP_HTTP_F_MULTI         0x02 /* run through a curl_multi handle */
 
+/* Bytes of the REQUEST_URI server variable copied, NUL included. */
+#define MAX_REQ_URI_LEN 512
+
 /* Include paths: when any are set, only functions defined in a file starting
  * with one of up to MAX_INCLUDE_PATHS prefixes produce a span. Patterns are
  * NUL padded and always shorter than MAX_FILE_LEN, since the kernel reads at
@@ -130,6 +134,16 @@ struct php_req_event {
 	char  file[MAX_FILE_LEN];
 	char  uri[MAX_URI_LEN];
 	char  method[MAX_METHOD_LEN];
+};
+
+/* 584 bytes. The REQUEST_URI the web server passed, as PHP registers it in
+ * $_SERVER: the path the client asked for, while php_req_event.uri is only
+ * what the SAPI made of it (the script name under php-fpm). */
+struct php_req_uri_event {
+	struct php_ev_hdr hdr;
+	__u32 len;  /* full length of the value; more than fits in uri[] when cut */
+	__u32 pad0;
+	char  uri[MAX_REQ_URI_LEN];
 };
 
 /* 1112 bytes */

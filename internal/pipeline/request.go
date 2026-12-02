@@ -2,7 +2,10 @@
 // once the request finishes, whether the trace is worth exporting.
 package pipeline
 
-import "sort"
+import (
+	"sort"
+	"strings"
+)
 
 // Span is one completed PHP userland function call, a database query when
 // Query is set, a memcached command when Memcached is set, or an HTTP request
@@ -114,9 +117,18 @@ type Request struct {
 	StartNS uint64
 	EndNS   uint64
 
-	File   string
+	File string
+	// URI is the request URI of the request__startup marker: what the SAPI
+	// made of the request, which under php-fpm is the script name, so
+	// /index.php for every request a front controller serves.
 	URI    string
 	Method string
+	// RequestURI is the REQUEST_URI server variable, the request target the
+	// client sent, query included. Empty when the script never built
+	// $_SERVER or the probe is off. RequestURITruncated is set when it was
+	// cut short.
+	RequestURI          string
+	RequestURITruncated bool
 
 	// Truncated is set when the kernel side dropped frames for this request
 	// (stack deeper than MAX_STACK_DEPTH, ring buffer full, or a bailout that
@@ -212,13 +224,50 @@ func (r *Request) TraceID() [16]byte {
 	return id
 }
 
-// RootName is the OTLP name of the request span.
-func (r *Request) RootName() string {
-	switch {
-	case r.Method != "" && r.URI != "":
-		return r.Method + " " + r.URI
-	case r.URI != "":
+// Path is the path the client asked for when REQUEST_URI is known, and the
+// SAPI's request URI otherwise.
+func (r *Request) Path() string {
+	if r.RequestURI == "" {
 		return r.URI
+	}
+
+	return splitRequestURI(r.RequestURI).path
+}
+
+// Query is the query string of REQUEST_URI, without the "?".
+func (r *Request) Query() string { return splitRequestURI(r.RequestURI).query }
+
+type requestTarget struct{ path, query string }
+
+// splitRequestURI splits a request target into path and query. The absolute
+// form a proxy receives ("http://host/path?q") is reduced to its path.
+func splitRequestURI(uri string) requestTarget {
+	if i := strings.Index(uri, "://"); i > 0 && !strings.Contains(uri[:i], "/") {
+		rest := uri[i+3:]
+		j := strings.IndexAny(rest, "/?")
+		if j < 0 {
+			return requestTarget{path: "/"}
+		}
+		uri = rest[j:]
+		if uri[0] == '?' {
+			uri = "/" + uri
+		}
+	}
+	uri, _, _ = strings.Cut(uri, "#")
+	path, query, _ := strings.Cut(uri, "?")
+
+	return requestTarget{path: path, query: query}
+}
+
+// RootName is the OTLP name of the request span: the method and the path the
+// client asked for, without the query.
+func (r *Request) RootName() string {
+	path := r.Path()
+	switch {
+	case r.Method != "" && path != "":
+		return r.Method + " " + path
+	case path != "":
+		return path
 	case r.File != "":
 		return r.File
 	default:

@@ -280,6 +280,91 @@ int BPF_USDT(usdt_request_shutdown, long file, long uri, long method)
 	return 0;
 }
 
+/*
+ * php_register_variable_ex(const char *var, zval *val, zval *track_vars_array)
+ * is how every SAPI fills $_SERVER from what the web server passed: php-fpm
+ * for each FastCGI parameter, mod_php for each entry of the Apache
+ * environment. Its REQUEST_URI is the path the client asked for, which the
+ * request__startup marker does not give: under php-fpm its URI is the script
+ * name, /index.php for a front controller. (The callers go through
+ * php_register_variable_safe, which distributions build inlined.)
+ *
+ * $_SERVER is only built when the script uses it (auto_globals_jit), which
+ * every framework does. $_GET, $_POST and $_COOKIE go through the same
+ * function, so a client can send a parameter named REQUEST_URI:
+ *  - $_GET and urlencoded $_POST are parsed into an array on the stack of the
+ *    parser, which is skipped. $_SERVER lives in the PHP globals;
+ *  - every other REQUEST_URI is reported, and userspace keeps the last one.
+ *    Request parameters are all parsed at startup, before the script can
+ *    build $_SERVER, so the server's value wins whenever there is one.
+ */
+#define REQ_URI_NAME     "REQUEST_URI"
+#define REQ_URI_NAME_LEN sizeof(REQ_URI_NAME) /* NUL included */
+
+/* zval and zend_string layout, unchanged since PHP 7.0. */
+#define ZVAL_TYPE_OFF  8  /* zval.u1.type_info; its low byte is the type */
+#define IS_STRING      6
+#define ZSTR_LEN_OFF   16 /* zend_string.len, after gc and h */
+#define ZSTR_VAL_OFF   24 /* zend_string.val, always NUL terminated */
+
+/* How far above the stack pointer an address still counts as the stack of
+ * the caller chain. */
+#define CALLER_STACK_SPAN (1 << 20)
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_register_variable, const char *var, const void *val,
+	       const void *track_vars_array)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	/* One byte longer than the name, so a longer name cut to it does not
+	 * also read REQ_URI_NAME_LEN bytes. */
+	char name[REQ_URI_NAME_LEN + 1];
+	struct php_req_state *st;
+	struct php_req_uri_event *e;
+	__u64 sp = PT_REGS_SP(ctx);
+	__u64 arr = (__u64)track_vars_array;
+	const char *str;
+	__u32 type = 0;
+	__u64 len = 0;
+
+	st = bpf_map_lookup_elem(&requests, &id);
+	if (!st || !val)
+		return 0;
+
+	if (!var ||
+	    bpf_probe_read_user_str(name, sizeof(name), var) != REQ_URI_NAME_LEN)
+		return 0;
+	for (int i = 0; i < REQ_URI_NAME_LEN - 1; i++)
+		if (name[i] != REQ_URI_NAME[i])
+			return 0;
+
+	if (arr >= sp && arr - sp < CALLER_STACK_SPAN)
+		return 0;
+
+	if (bpf_probe_read_user(&type, sizeof(type), val + ZVAL_TYPE_OFF) ||
+	    (type & 0xff) != IS_STRING)
+		return 0;
+	if (bpf_probe_read_user(&str, sizeof(str), val) || !str)
+		return 0;
+	bpf_probe_read_user(&len, sizeof(len), str + ZSTR_LEN_OFF);
+
+	e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e)
+		return 0;
+
+	fill_hdr(&e->hdr, PHP_EV_REQ_URI, id, st);
+	e->hdr.ts_start = 0;
+	e->hdr.ts_end = 0;
+	e->hdr.span_id = st->root_span_id;
+	e->hdr.parent_span_id = 0;
+	e->len = len > 0xffffffff ? 0xffffffff : (__u32)len;
+	e->pad0 = 0;
+	READ_USTR(e->uri, (unsigned long)(str + ZSTR_VAL_OFF));
+	bpf_ringbuf_submit(e, 0);
+
+	return 0;
+}
+
 SEC("usdt")
 int BPF_USDT(usdt_function_entry, long func_name, long req_file, long lineno,
 	     long classname, long scope)

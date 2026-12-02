@@ -500,3 +500,78 @@ func TestHTTPSpans(t *testing.T) {
 		t.Errorf("HTTPRequests = %d, want 2", s.HTTPRequests)
 	}
 }
+
+func TestRequestURINamesRootSpan(t *testing.T) {
+	sink := &capture{}
+	agg := New(Config{}, sink)
+
+	key := uint64(31)<<32 | 31
+	now := time.Now()
+	agg.Handle(startEvent(key, 0), now)
+	uri := &event.Event{
+		Type: event.TypeReqURI, PID: uint32(key >> 32), TID: uint32(key),
+		TraceIDHi: traceHi, TraceIDLo: traceLo, SpanID: rootID,
+		RequestURI: "/todos/3/toggle?page=2", RequestURILen: 22,
+	}
+	agg.Handle(uri, now)
+	// A record of another request on the same thread is ignored.
+	stale := *uri
+	stale.TraceIDLo++
+	stale.RequestURI = "/other"
+	agg.Handle(&stale, now)
+	agg.Handle(endEvent(key, 0, uint64(time.Second)), now)
+
+	r := sink.got[0]
+	if r.RequestURI != "/todos/3/toggle?page=2" || r.RequestURITruncated {
+		t.Errorf("RequestURI %q truncated %v", r.RequestURI, r.RequestURITruncated)
+	}
+	if got := r.RootName(); got != "GET /todos/3/toggle" {
+		t.Errorf("RootName = %q", got)
+	}
+	if r.Path() != "/todos/3/toggle" || r.Query() != "page=2" {
+		t.Errorf("Path %q Query %q", r.Path(), r.Query())
+	}
+}
+
+func TestRequestURITruncated(t *testing.T) {
+	sink := &capture{}
+	agg := New(Config{}, sink)
+
+	key := uint64(32)<<32 | 32
+	now := time.Now()
+	agg.Handle(startEvent(key, 0), now)
+	agg.Handle(&event.Event{
+		Type: event.TypeReqURI, PID: uint32(key >> 32), TID: uint32(key),
+		TraceIDHi: traceHi, TraceIDLo: traceLo,
+		RequestURI: "/long", RequestURILen: 900,
+	}, now)
+	agg.Handle(endEvent(key, 0, uint64(time.Second)), now)
+
+	if r := sink.got[0]; !r.RequestURITruncated {
+		t.Error("RequestURITruncated not set")
+	}
+}
+
+func TestRootNameWithoutRequestURI(t *testing.T) {
+	r := &Request{URI: "/index.php", Method: "POST"}
+	if got := r.RootName(); got != "POST /index.php" {
+		t.Errorf("RootName = %q", got)
+	}
+}
+
+func TestSplitRequestURI(t *testing.T) {
+	for _, c := range []struct{ in, path, query string }{
+		{"/", "/", ""},
+		{"/a/b?x=1&y", "/a/b", "x=1&y"},
+		{"/a#frag", "/a", ""},
+		{"/a/b://c", "/a/b://c", ""},
+		{"http://example.com/p?q=1", "/p", "q=1"},
+		{"https://example.com", "/", ""},
+		{"http://example.com?q", "/", "q"},
+	} {
+		got := splitRequestURI(c.in)
+		if got.path != c.path || got.query != c.query {
+			t.Errorf("splitRequestURI(%q) = %+v, want %q %q", c.in, got, c.path, c.query)
+		}
+	}
+}

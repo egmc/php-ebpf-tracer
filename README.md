@@ -34,6 +34,8 @@ OTLP で送信する自動計装エージェントです。PHP 側にはエク�
 - **HTTP リクエスト** (`-trace-curl`): libcurl に uprobe を張り、curl 拡張 (`curl_exec`,
   `curl_multi_exec`、それを使う Guzzle や Laravel の HTTP クライアント) のリクエストを、
   メソッド・URL・ステータス付きのスパンとして送ります。
+- **リクエストのパス**: `$_SERVER` を作る PHP の関数に uprobe を張り、`REQUEST_URI` から
+  リクエストスパンの名前を `GET /todos/3/toggle` のように付けます (`-request-uri`、既定で有効)。
 - **ID はカーネルで採番**: trace id / span id を BPF 側で生成し、Go 側は
   そのまま OTel スパンに載せます。
 
@@ -221,6 +223,8 @@ gcx resources push -p examples/grafana
 | `-trace-curl` | `false` | curl 拡張の HTTP リクエストをスパンにする ([HTTP リクエスト (curl)](#http-リクエスト-curl)) |
 | `-libcurl` | (自動検出) | curl 拡張がリンクしている libcurl.so のパス |
 | `-curl-raw-url` | `false` | URL のクエリの値をそのまま送る。既定では `REDACTED` に置き換える |
+| `-request-uri` | `true` | リクエストスパンの名前とパスを `REQUEST_URI` から取る ([リクエストスパンの名前](#リクエストスパンの名前)) |
+| `-request-raw-query` | `false` | リクエストのクエリの値をそのまま送る。既定では `REDACTED` に置き換える |
 | `-otlp-protocol` | `grpc` | `grpc` / `http` / `stdout` |
 | `-otlp-endpoint` | (空) | `host:port` か `https://host/path` 形式の URL。URL なら TLS はスキームで決まり、http ではパスがそのまま使われる。空なら `OTEL_EXPORTER_OTLP_*` 環境変数に従う |
 | `-otlp-insecure` | `true` | `host:port` 指定時に TLS を使わない。リモートに送るときは `-otlp-insecure=false` |
@@ -388,6 +392,40 @@ URL とメソッドは `curl_easy_setopt` (`CURLOPT_URL`, `CURLOPT_CUSTOMREQUEST
 - 動作確認は x86_64 の libcurl 7.81.0 (Ubuntu 22.04 の libcurl4)、PHP 8.1、Guzzle 7、
   Laravel 10 で行っています。
 
+## リクエストスパンの名前
+
+リクエストスパンの名前は `GET /todos/3/toggle` のように、メソッドとクライアントが要求した
+パス (クエリを除く) にします。
+
+`request__startup` / `request__shutdown` が渡す URI は、php-fpm ではスクリプト名
+(`SCRIPT_NAME`) です。Laravel や WordPress のようにすべてのリクエストを `index.php` で
+受けるアプリでは常に `/index.php` になり、どのリクエストか区別できません。mod_php でも、
+`.htaccess` の `RewriteRule` で `index.php` に渡すと内部リダイレクトになるので同じです。
+
+そこで、PHP が `$_SERVER` を作るときに変数を 1 つずつ登録する `php_register_variable_ex`
+に uprobe を張り、Web サーバが渡した `REQUEST_URI` を読みます。PHP が拡張向けに公開している
+関数なので、strip されたバイナリでも `-binary` の実行ファイルから見つかります。
+見つからないバイナリでは警告を出し、従来どおり SAPI の URI を使います。
+
+| 属性 | 内容 |
+| --- | --- |
+| `url.path` | クライアントが要求したパス |
+| `url.query` | クエリ。値は既定で `REDACTED` に置き換える (`-request-raw-query` で無効) |
+| `php.sapi.request_uri` | SAPI の URI (php-fpm ではスクリプト名) |
+| `php.request_uri.truncated` | `REQUEST_URI` が 511 バイトを超えて切れたとき `true` |
+
+- **`$_SERVER` を使わないスクリプトでは取れません。** PHP の既定 (`auto_globals_jit`) では、
+  スクリプトが `$_SERVER` を使ったときだけ作られるためです。Laravel や WordPress は必ず使います。
+  取れなかったリクエストは従来どおり SAPI の URI (`/index.php` など) を名前にします。
+- `$_GET` / `$_POST` / `$_COOKIE` も同じ関数で登録されるので、クライアントが `REQUEST_URI` という
+  名前のパラメータを送ることができます。`$_GET` と urlencoded の `$_POST` はスタック上の配列に
+  登録されるので無視し、それ以外は最後の値を使います。リクエストのパラメータは起動時に、
+  `$_SERVER` はスクリプトが使うときに登録されるので、`$_SERVER` があれば必ずその値になります。
+- パスごとにスパン名が変わるので、`/todos/3` と `/todos/4` は別の名前になります。スパン名で
+  集計する機能 (Tempo の span metrics など) では種類が増えます。
+- 読む値は `zval` と `zend_string` のレイアウトに依存します (PHP 7.0 以降変わっていません)。
+  動作確認は x86_64 の PHP 8.1 (php-fpm、Ubuntu 22.04) で行っています。
+
 ## 送信判定 (テールサンプリング) の仕組み
 
 1. `request__startup` でカーネルが trace id / root span id を採番し、
@@ -475,6 +513,7 @@ internal/mysqlnd/       mysqlnd のメソッドテーブルから uprobe の位�
 internal/elfsym/        共有ライブラリの公開シンボルから uprobe の位置を求める (cgo なし)
 internal/libmemcached/  memcached のプローブを張る libmemcached の関数
 internal/libcurl/       HTTP のプローブを張る libcurl の関数
+internal/requesturi/    REQUEST_URI のプローブを張る PHP の関数
 internal/monoclock/     CLOCK_MONOTONIC → 壁時計の変換
 cmd/php-ebpf-tracer/    CLI
 docker/                 PHP (dtrace 有効) とトレーサのイメージ、静的リリースビルド (release.Dockerfile)

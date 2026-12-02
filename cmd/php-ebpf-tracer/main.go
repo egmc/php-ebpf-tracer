@@ -30,6 +30,7 @@ import (
 	"github.com/egmc/php-ebpf-tracer/internal/mysqlnd"
 	"github.com/egmc/php-ebpf-tracer/internal/otelexport"
 	"github.com/egmc/php-ebpf-tracer/internal/pipeline"
+	"github.com/egmc/php-ebpf-tracer/internal/requesturi"
 )
 
 type stringList []string
@@ -88,6 +89,9 @@ type options struct {
 	traceCurl bool
 	libcurl   string
 	rawURLs   bool
+
+	requestURI      bool
+	rawRequestQuery bool
 
 	minDuration   time.Duration
 	minSpan       time.Duration
@@ -167,6 +171,12 @@ func parseFlags() *options {
 		"libcurl.so the PHP curl extension is linked against (default: found automatically)")
 	flag.BoolVar(&o.rawURLs, "curl-raw-url", false,
 		"export URLs with their query values; by default they are replaced with REDACTED")
+
+	flag.BoolVar(&o.requestURI, "request-uri", true,
+		"name the request span after the path the client asked for (REQUEST_URI), using a uprobe on "+
+			"php_register_variable_ex; otherwise it is the SAPI's URI, the script name under php-fpm")
+	flag.BoolVar(&o.rawRequestQuery, "request-raw-query", false,
+		"export the query string of the request with its values; by default they are replaced with REDACTED")
 
 	flag.DurationVar(&o.minDuration, "min-duration", 100*time.Millisecond,
 		"export a trace only when request__shutdown minus request__startup is at least this long (0 = export everything)")
@@ -286,6 +296,7 @@ func run() error {
 		QueueSize:          o.queueSize,
 		RawQueries:         o.rawQueries,
 		RawURLs:            o.rawURLs,
+		RawRequestQuery:    o.rawRequestQuery,
 		Clock:              clock,
 		Logger:             log,
 	})
@@ -321,6 +332,11 @@ func run() error {
 		}
 	}
 
+	var requestURIs []*elfsym.Offsets
+	if o.requestURI {
+		requestURIs = resolveRequestURI(o.binaries, log)
+	}
+
 	tracer, err := bpftracer.New(bpftracer.Config{
 		Object:          bpfobj.Object,
 		ObjectPath:      o.bpfObject,
@@ -335,6 +351,7 @@ func run() error {
 		MySQL:           mysql,
 		Memcached:       memcached,
 		Curl:            curl,
+		RequestURI:      requestURIs,
 		Logger:          log,
 	})
 	if err != nil {
@@ -363,6 +380,7 @@ func run() error {
 		"mysql", mysqlPath(mysql),
 		"memcached", libraryPath(memcached),
 		"curl", libraryPath(curl),
+		"request_uri", len(requestURIs) > 0,
 		"max_depth", o.maxDepth,
 		"min_duration", o.minDuration,
 		"otlp", o.otlpProtocol,
@@ -507,6 +525,24 @@ func resolveLibrary(trace, pathFlag, path string,
 	}
 
 	return offsets, nil
+}
+
+// resolveRequestURI finds the function that fills $_SERVER in each PHP
+// binary. The probe is on by default, so a binary without it only loses the
+// request path, with a warning.
+func resolveRequestURI(binaries []string, log *slog.Logger) []*elfsym.Offsets {
+	var out []*elfsym.Offsets
+	for _, b := range binaries {
+		o, err := requesturi.Resolve(b)
+		if err != nil {
+			log.Warn("request spans keep the SAPI's URI; pass -request-uri=false to silence this",
+				"binary", b, "error", err)
+			continue
+		}
+		out = append(out, o)
+	}
+
+	return out
 }
 
 func libraryPath(o *elfsym.Offsets) string {

@@ -517,3 +517,39 @@ func TestExportHTTPSpans(t *testing.T) {
 		}
 	}
 }
+
+func TestExportRequestURI(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		ctx := context.Background()
+		sink := tracetest.NewInMemoryExporter()
+
+		exp, err := newWith(ctx, Config{ServiceName: "php-test", RawRequestQuery: raw}, sink)
+		if err != nil {
+			t.Fatalf("newWith: %v", err)
+		}
+		t.Cleanup(func() { _ = exp.Shutdown(ctx) })
+
+		exp.Export(&pipeline.Request{
+			TraceIDHi: 1, TraceIDLo: 2, RootSpanID: 0x10,
+			StartNS: 1_000, EndNS: 9_000, URI: "/index.php", Method: "GET",
+			RequestURI: "/todos?page=2&q=secret", RequestURITruncated: true,
+		})
+		if err := exp.ForceFlush(ctx); err != nil {
+			t.Fatalf("ForceFlush: %v", err)
+		}
+
+		spans := sink.GetSpans()
+		if len(spans) != 1 || spans[0].Name != "GET /todos" {
+			t.Fatalf("spans = %v", spanNames(spans))
+		}
+		a := attrMap(spans[0])
+		query := "page=REDACTED&q=REDACTED"
+		if raw {
+			query = "page=2&q=secret"
+		}
+		if a["url.path"] != "/todos" || a["url.query"] != query ||
+			a["php.sapi.request_uri"] != "/index.php" || a["php.request_uri.truncated"] != "true" {
+			t.Errorf("raw=%v attributes = %v", raw, a)
+		}
+	}
+}

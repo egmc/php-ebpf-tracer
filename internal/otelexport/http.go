@@ -78,16 +78,23 @@ func sanitizeURL(u *url.URL, raw bool) string {
 		c.User = url.UserPassword(redacted, redacted)
 	}
 	if !raw && c.RawQuery != "" {
-		parts := strings.Split(c.RawQuery, "&")
-		for i, p := range parts {
-			if k, _, ok := strings.Cut(p, "="); ok {
-				parts[i] = k + "=" + redacted
-			}
-		}
-		c.RawQuery = strings.Join(parts, "&")
+		c.RawQuery = redactQuery(c.RawQuery)
 	}
 
 	return c.String()
+}
+
+// redactQuery replaces the value of every key=value pair of a query string
+// with REDACTED, keeping the keys.
+func redactQuery(q string) string {
+	parts := strings.Split(q, "&")
+	for i, p := range parts {
+		if k, _, ok := strings.Cut(p, "="); ok {
+			parts[i] = k + "=" + redacted
+		}
+	}
+
+	return strings.Join(parts, "&")
 }
 
 // httpFailed reports whether a transfer failed: libcurl gave up, or the

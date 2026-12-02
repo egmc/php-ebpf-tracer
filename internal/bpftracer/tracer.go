@@ -98,6 +98,10 @@ type Config struct {
 	// Curl, when set, attaches uprobes to these libcurl functions and
 	// reports each transfer of the PHP curl extension as a span.
 	Curl *elfsym.Offsets
+	// RequestURI, when set, attaches a uprobe to the function each PHP
+	// binary fills $_SERVER with, one entry per binary, and reports the
+	// REQUEST_URI of each request.
+	RequestURI []*elfsym.Offsets
 
 	// ProcRoot is the procfs mount used for process discovery.
 	ProcRoot string
@@ -227,6 +231,11 @@ func (t *Tracer) load() error {
 	}
 	if err := t.attachLibrary("libcurl", t.cfg.Curl); err != nil {
 		return err
+	}
+	for _, m := range t.cfg.RequestURI {
+		if err := t.attachLibrary("request URI", m); err != nil {
+			return err
+		}
 	}
 
 	if t.ring, err = t.module.InitRingBuf("events", t.events); err != nil {

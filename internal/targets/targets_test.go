@@ -97,8 +97,8 @@ func (w *world) process(pid int, exe string, mapped ...string) {
 		if err != nil {
 			w.t.Fatal(err)
 		}
-		lines = append(lines, fmt.Sprintf("7f0000000000-7f0000100000 r-xp 00000000 %x:%x %d %s",
-			id.Major, id.Minor, id.Inode, f))
+		lines = append(lines, fmt.Sprintf("7f0000000000-7f0000100000 r-xp 00000000 00:%x %d %s",
+			pid, id.Inode, f))
 	}
 	if err := os.WriteFile(filepath.Join(dir, "maps"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 		w.t.Fatal(err)
@@ -333,5 +333,26 @@ func TestMissingConfiguredBinary(t *testing.T) {
 	_, err := New(Config{Binaries: []string{"/nonexistent/php"}, Proc: procfs.Proc{Root: t.TempDir()}}, &fakeAttacher{})
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Every container of an image sees the same files through its own overlay
+// mount, which /proc/<pid>/maps reports as a device of its own. They are
+// still one file to attach.
+func TestSameFileInTwoContainers(t *testing.T) {
+	w := newWorld(t)
+	fpm := w.file("php-fpm")
+	curl := w.file("libcurl.so.4")
+	// process() writes a different device for each pid.
+	w.process(80, fpm, curl)
+	w.process(81, fpm, curl)
+
+	att := &fakeAttacher{}
+	m := w.manager(Config{ExePatterns: []string{"php-fpm"}, Curl: true}, att)
+	if _, err := m.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	if len(att.binaries) != 1 || len(att.uprobes) != 1 || m.Processes() != 2 {
+		t.Errorf("binaries %v, uprobes %v, processes %d", att.binaries, att.uprobes, m.Processes())
 	}
 }

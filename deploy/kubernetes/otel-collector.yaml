@@ -2,9 +2,11 @@
 # container.id / k8s.pod.uid php-ebpf-tracer adds into Kubernetes metadata,
 # and pick service.name from the pod. Merge them into your Collector's
 # configuration; the Collector needs a ServiceAccount allowed to get, list
-# and watch pods, namespaces and replicasets (see the k8sattributes processor
-# documentation).
+# and watch pods, namespaces, nodes and replicasets (see the k8sattributes
+# processor documentation).
 processors:
+  # Called k8s_attributes in recent Collector releases, which still accept
+  # this name.
   k8sattributes:
     # The spans come from the tracer's pod, not from the PHP pod, so the
     # connection cannot tell the pod: match on what the tracer sends.

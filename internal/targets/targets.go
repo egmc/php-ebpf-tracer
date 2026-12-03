@@ -10,8 +10,9 @@
 //
 // Uprobes are bound to a file, not a process, so each file is attached once
 // for every process that runs it, present and future. Files are told apart by
-// the device and inode /proc/<pid>/maps reports, which for a container's
-// overlay filesystem are those of the underlying file the probes end up on.
+// procfs.FileID, which is the same for the copies of a file every container
+// of an image sees: attaching it once per container would fire each probe
+// once per container.
 //
 // The package is free of cgo so it can be tested anywhere.
 package targets
@@ -119,11 +120,9 @@ type Manager struct {
 	log *slog.Logger
 	att Attacher
 
-	// files are keyed by the identity /proc/<pid>/maps reports.
 	files map[fileKey]*file
-	// static are the PHP binaries given by path, keyed by their stat
-	// identity, which on some filesystems differs from the one maps reports.
-	static map[procfs.FileID]*file
+	// static are the PHP binaries given by path.
+	static map[procfs.FileID]bool
 	// procs are the traced processes; others the processes looked at and
 	// found not to be PHP, by the executable they ran then.
 	procs  map[int]*proc
@@ -178,7 +177,7 @@ func newManager(cfg Config, att Attacher) (*Manager, error) {
 		log:    cfg.Logger,
 		att:    att,
 		files:  map[fileKey]*file{},
-		static: map[procfs.FileID]*file{},
+		static: map[procfs.FileID]bool{},
 		procs:  map[int]*proc{},
 		others: map[int]procfs.FileID{},
 		self:   os.Getpid(),
@@ -206,11 +205,16 @@ func (m *Manager) attachConfigured() error {
 		if err != nil {
 			return err
 		}
+		key := fileKey{id, kindPHP}
+		if m.files[key] != nil {
+			continue // the same file twice
+		}
 		f, err := m.attachPHP(b)
 		if err != nil {
 			return err
 		}
-		m.static[id] = f
+		m.files[key] = f
+		m.static[id] = true
 		if isLibphp(b) {
 			m.libphp = true
 		}
@@ -360,7 +364,7 @@ func isLibphp(p string) bool { return strings.HasPrefix(path.Base(p), "libphp") 
 // wanted reports whether the process runs a configured binary or an
 // executable whose name matches a pattern.
 func (m *Manager) wanted(pid int, exe procfs.FileID) bool {
-	if _, ok := m.static[exe]; ok {
+	if m.static[exe] {
 		return true
 	}
 	if len(m.cfg.ExePatterns) > 0 {
@@ -385,7 +389,7 @@ func (m *Manager) wanted(pid int, exe procfs.FileID) bool {
 		if !isLibphp(mp.Path) {
 			continue
 		}
-		if id, err := procfs.Stat(m.cfg.Proc.HostPath(pid, mp.Path)); err == nil && m.static[id] != nil {
+		if id, err := procfs.Stat(m.cfg.Proc.HostPath(pid, mp.Path)); err == nil && m.static[id] {
 			return true
 		}
 	}
@@ -452,18 +456,14 @@ func (m *Manager) track(pid int, exe procfs.FileID) *proc {
 // php returns the PHP binary a mapping is, attaching it the first time it is
 // seen. Mappings that are not PHP come back unattached.
 func (m *Manager) php(pid int, mp procfs.Mapping) *file {
-	key := fileKey{mp.ID, kindPHP}
+	hostPath := m.cfg.Proc.HostPath(pid, mp.Path)
+	id, err := procfs.Stat(hostPath)
+	if err != nil {
+		return &file{path: hostPath} // gone
+	}
+	key := fileKey{id, kindPHP}
 	if f, ok := m.files[key]; ok {
 		return f
-	}
-
-	hostPath := m.cfg.Proc.HostPath(pid, mp.Path)
-	// A binary given by path was attached already, under its stat identity.
-	if id, err := procfs.Stat(hostPath); err == nil {
-		if f, ok := m.static[id]; ok {
-			m.files[key] = f
-			return f
-		}
 	}
 
 	f := &file{path: hostPath}
@@ -487,15 +487,19 @@ func (m *Manager) php(pid int, mp procfs.Mapping) *file {
 
 // library attaches a library mapping as k the first time it is seen.
 func (m *Manager) library(pid int, mp procfs.Mapping, k kind) {
-	key := fileKey{mp.ID, k}
+	hostPath := m.cfg.Proc.HostPath(pid, mp.Path)
+	id, err := procfs.Stat(hostPath)
+	if err != nil {
+		return
+	}
+	key := fileKey{id, k}
 	if _, ok := m.files[key]; ok {
 		return
 	}
-	hostPath := m.cfg.Proc.HostPath(pid, mp.Path)
 	f := &file{path: hostPath}
 	m.files[key] = f
 
-	err := m.attachLibrary(k, hostPath)
+	err = m.attachLibrary(k, hostPath)
 	switch {
 	case err == nil:
 		f.attached = true
@@ -532,18 +536,10 @@ func (m *Manager) Attached() map[string]int {
 	for k, n := range m.libraries {
 		out[k.String()] += n
 	}
-	seen := map[*file]bool{}
-	count := func(k kind, f *file) {
-		if f.attached && !seen[f] {
-			seen[f] = true
-			out[k.String()]++
-		}
-	}
-	for _, f := range m.static {
-		count(kindPHP, f)
-	}
 	for key, f := range m.files {
-		count(key.kind, f)
+		if f.attached {
+			out[key.kind.String()]++
+		}
 	}
 
 	return out

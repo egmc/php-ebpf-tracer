@@ -47,7 +47,7 @@ func TestParseMapsLine(t *testing.T) {
 	if !ok {
 		t.Fatal("file mapping not recognised")
 	}
-	want := Mapping{Path: "/usr/lib/x86_64-linux-gnu/libcurl.so.4.7.0", ID: FileID{Major: 0xfd, Minor: 1, Inode: 1835}}
+	want := Mapping{Path: "/usr/lib/x86_64-linux-gnu/libcurl.so.4.7.0", Inode: 1835}
 	if m != want {
 		t.Errorf("got %+v, want %+v", m, want)
 	}
@@ -68,18 +68,19 @@ func TestParseMapsLine(t *testing.T) {
 	}
 }
 
-func TestDevNumbers(t *testing.T) {
-	// makedev(0xfd, 0x01) and makedev(0x103, 0x12345)
-	for _, tc := range []struct {
-		dev          uint64
-		major, minor uint32
-	}{
-		{0xfd01, 0xfd, 1},
-		{0x12310345, 0x103, 0x12345},
-	} {
-		if ma, mi := major(tc.dev), minor(tc.dev); ma != tc.major || mi != tc.minor {
-			t.Errorf("dev %#x = %x:%x, want %x:%x", tc.dev, ma, mi, tc.major, tc.minor)
-		}
+func TestStatIgnoresPath(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "php-fpm")
+	if err := os.WriteFile(f, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	a, err1 := Stat(f)
+	b, err2 := Stat(filepath.Join(dir, "link"))
+	if err1 != nil || err2 != nil || a != b || a.Size != 1 {
+		t.Errorf("%+v %v, %+v %v", a, err1, b, err2)
 	}
 }
 
@@ -127,7 +128,7 @@ func TestProc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m) != 2 || m[0].Path != "/usr/local/sbin/php-fpm" || m[1].ID.Inode != 120 {
+	if len(m) != 2 || m[0].Path != "/usr/local/sbin/php-fpm" || m[1].Inode != 120 {
 		t.Errorf("Maps = %+v", m)
 	}
 	if c, err := p.Container(42); err != nil || c.ID != cid {

@@ -18,14 +18,23 @@ import (
 )
 
 // FileID identifies a file independently of the path and mount namespace it
-// is reached through. Uprobes are bound to the file itself, so two processes
-// running the same FileID share them.
+// is reached through. Uprobes are bound to a file, not a process, so two
+// processes running the same FileID share them.
+//
+// The device is left out: a container's overlay filesystem reports its own
+// device for every file, also in /proc/<pid>/maps, while the uprobe lands on
+// the underlying file, shared by every container of the image. Overlayfs
+// does report that file's inode number, which together with the size and
+// modification time tells files apart.
 type FileID struct {
-	Major, Minor uint32
-	Inode        uint64
+	Inode   uint64
+	Size    int64
+	ModTime int64 // ns since the epoch
 }
 
-func (id FileID) String() string { return fmt.Sprintf("%x:%x/%d", id.Major, id.Minor, id.Inode) }
+func (id FileID) String() string {
+	return fmt.Sprintf("ino %d size %d mtime %d", id.Inode, id.Size, id.ModTime)
+}
 
 // Stat returns the FileID of the file at path.
 func Stat(path string) (FileID, error) {
@@ -37,14 +46,9 @@ func Stat(path string) (FileID, error) {
 	if !ok {
 		return FileID{}, fmt.Errorf("unexpected stat type for %s", path)
 	}
-	dev := uint64(st.Dev) //nolint:unconvert // uint32 on some architectures
 
-	return FileID{Major: major(dev), Minor: minor(dev), Inode: st.Ino}, nil
+	return FileID{Inode: st.Ino, Size: fi.Size(), ModTime: fi.ModTime().UnixNano()}, nil
 }
-
-// major and minor decode a Linux dev_t as glibc's gnu_dev_major/minor do.
-func major(dev uint64) uint32 { return uint32((dev>>8)&0xfff | (dev>>32)&^0xfff) }
-func minor(dev uint64) uint32 { return uint32(dev&0xff | (dev>>12)&^0xff) }
 
 // Proc reads one procfs mount.
 type Proc struct {
@@ -88,8 +92,8 @@ func (p Proc) ExeID(pid int) (FileID, error) { return Stat(p.path(pid, "exe")) }
 // Mapping is a file mapped by a process.
 type Mapping struct {
 	// Path is where the process sees the file, in its own mount namespace.
-	Path string
-	ID   FileID
+	Path  string
+	Inode uint64
 }
 
 // Maps returns the files the process maps, each once.
@@ -104,13 +108,13 @@ func (p Proc) Maps(pid int) ([]Mapping, error) {
 }
 
 func parseMaps(f *os.File) ([]Mapping, error) {
-	seen := map[FileID]bool{}
+	seen := map[string]bool{}
 	var out []Mapping
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		if m, ok := parseMapsLine(sc.Text()); ok && !seen[m.ID] {
-			seen[m.ID] = true
+		if m, ok := parseMapsLine(sc.Text()); ok && !seen[m.Path] {
+			seen[m.Path] = true
 			out = append(out, m)
 		}
 	}
@@ -132,31 +136,22 @@ func parseMapsLine(line string) (Mapping, bool) {
 	if err != nil || ino == 0 {
 		return Mapping{}, false
 	}
-	maj, min, ok := strings.Cut(fields[3], ":")
-	if !ok {
-		return Mapping{}, false
-	}
-	ma, err1 := strconv.ParseUint(maj, 16, 32)
-	mi, err2 := strconv.ParseUint(min, 16, 32)
-	if err1 != nil || err2 != nil {
-		return Mapping{}, false
-	}
 	// A path with spaces is split into several fields.
 	path := strings.Join(fields[5:], " ")
 	if strings.HasSuffix(path, " (deleted)") {
 		return Mapping{}, false
 	}
 
-	return Mapping{Path: path, ID: FileID{Major: uint32(ma), Minor: uint32(mi), Inode: ino}}, true
+	return Mapping{Path: path, Inode: ino}, true
 }
 
 // SameRoot reports whether the process sees the same root directory as the
 // tracer, i.e. whether its paths can be used as they are.
 func (p Proc) SameRoot(pid int) bool {
-	self, err1 := Stat("/")
-	root, err2 := Stat(p.path(pid, "root"))
+	self, err1 := os.Stat("/")
+	root, err2 := os.Stat(p.path(pid, "root"))
 
-	return err1 == nil && err2 == nil && self == root
+	return err1 == nil && err2 == nil && os.SameFile(self, root)
 }
 
 // HostPath returns a path the tracer can open the file at path in the

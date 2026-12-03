@@ -1,15 +1,12 @@
-// Package bpftracer loads the USDT eBPF program, attaches it to a PHP binary
-// and forwards ring buffer records to the rest of the pipeline.
+// Package bpftracer loads the eBPF program, attaches it to the PHP binaries
+// and libraries it is given and forwards ring buffer records to the rest of
+// the pipeline.
 package bpftracer
 
 import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
-	"strconv"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -17,6 +14,7 @@ import (
 
 	"github.com/egmc/php-ebpf-tracer/internal/elfsym"
 	"github.com/egmc/php-ebpf-tracer/internal/mysqlnd"
+	"github.com/egmc/php-ebpf-tracer/internal/phpbin"
 )
 
 // Probe names as they appear in the ELF SDT notes of a PHP built with
@@ -60,20 +58,19 @@ const (
 	AttachModeScan AttachMode = "scan"
 )
 
-// Config configures the eBPF side of the tracer.
+// Config configures the eBPF side of the tracer. Probes are attached
+// afterwards, as PHP binaries and libraries are found.
 type Config struct {
 	// Object is the compiled php_tracer.bpf.o, normally the copy embedded in
 	// the binary. ObjectPath, when set, loads it from a file instead.
 	Object     []byte
 	ObjectPath string
-	// Binaries are the PHP executables (or shared objects) carrying the USDT
-	// notes, e.g. /usr/local/bin/php and /usr/local/sbin/php-fpm.
-	Binaries []string
 	// Provider is the USDT provider name, "php" for php-src.
 	Provider string
 	// PID restricts tracing to a single process, or AttachAllPIDs.
 	PID int
-	// AttachMode selects global versus per-process attachment.
+	// AttachMode selects global versus per-process attachment of USDT
+	// markers.
 	AttachMode AttachMode
 	// TraceFunctions enables the function__entry/function__return probes.
 	TraceFunctions bool
@@ -89,22 +86,6 @@ type Config struct {
 	// span; the callees of a skipped function are attached to its nearest
 	// reported ancestor. Empty traces every file. At most MaxIncludePaths.
 	IncludePaths []string
-	// MySQL, when set, attaches uprobes to these mysqlnd functions and
-	// reports each query as a span under the PHP frame that issued it.
-	MySQL *mysqlnd.Offsets
-	// Memcached, when set, attaches uprobes to these libmemcached functions
-	// and reports each command of the PHP memcached extension as a span.
-	Memcached *elfsym.Offsets
-	// Curl, when set, attaches uprobes to these libcurl functions and
-	// reports each transfer of the PHP curl extension as a span.
-	Curl *elfsym.Offsets
-	// RequestURI, when set, attaches a uprobe to the function each PHP
-	// binary fills $_SERVER with, one entry per binary, and reports the
-	// REQUEST_URI of each request.
-	RequestURI []*elfsym.Offsets
-
-	// ProcRoot is the procfs mount used for process discovery.
-	ProcRoot string
 
 	Logger *slog.Logger
 }
@@ -122,9 +103,6 @@ func (c *Config) setDefaults() {
 	if c.MaxDepth == 0 {
 		c.MaxDepth = 32
 	}
-	if c.ProcRoot == "" {
-		c.ProcRoot = "/proc"
-	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
@@ -139,15 +117,15 @@ type Tracer struct {
 	ring     *bpf.RingBuffer
 	events   chan []byte
 
-	// links is keyed by the pid the probes were attached with; AttachAllPIDs
-	// for a global attach.
-	links map[int][]*bpf.BPFLink
-	// uprobeLinks are the mysqlnd, libmemcached and libcurl uprobes. They
-	// are attached once for every process, so Rescan leaves them alone.
-	uprobeLinks []*bpf.BPFLink
-	// scanning is set when per-process discovery is in use.
-	scanning bool
-	closed   bool
+	// pidLinks are the USDT probes attached for one process, when the
+	// kernel cannot attach them for every process of a binary at once.
+	pidLinks map[int][]*bpf.BPFLink
+	// links are attached once for every process: USDT markers and uprobes
+	// on PHP binaries and libraries.
+	links []*bpf.BPFLink
+	// cookies reports whether the kernel takes BPF cookies on uprobes.
+	cookies bool
+	closed  bool
 }
 
 // New loads the BPF object, applies the configuration to its .rodata globals
@@ -162,8 +140,10 @@ func New(cfg Config) (*Tracer, error) {
 	if cfg.ObjectPath == "" && len(cfg.Object) == 0 {
 		return nil, errors.New("bpftracer: Object or ObjectPath is required")
 	}
-	if len(cfg.Binaries) == 0 {
-		return nil, errors.New("bpftracer: at least one binary to attach to is required")
+	switch cfg.AttachMode {
+	case AttachModeAuto, AttachModeGlobal, AttachModeScan:
+	default:
+		return nil, fmt.Errorf("unknown attach mode %q", cfg.AttachMode)
 	}
 
 	module, err := openModule(cfg)
@@ -172,11 +152,11 @@ func New(cfg Config) (*Tracer, error) {
 	}
 
 	t := &Tracer{
-		cfg:    cfg,
-		log:    cfg.Logger,
-		module: module,
-		events: make(chan []byte, 8192),
-		links:  make(map[int][]*bpf.BPFLink),
+		cfg:      cfg,
+		log:      cfg.Logger,
+		module:   module,
+		events:   make(chan []byte, 8192),
+		pidLinks: make(map[int][]*bpf.BPFLink),
 	}
 
 	// The module is owned by t from here on, so every failure below goes
@@ -220,23 +200,7 @@ func (t *Tracer) load() error {
 		return fmt.Errorf("find requests map: %w", err)
 	}
 
-	if err := t.attachInitial(); err != nil {
-		return err
-	}
-	if err := t.attachQueries(); err != nil {
-		return err
-	}
-	if err := t.attachLibrary("libmemcached", t.cfg.Memcached); err != nil {
-		return err
-	}
-	if err := t.attachLibrary("libcurl", t.cfg.Curl); err != nil {
-		return err
-	}
-	for _, m := range t.cfg.RequestURI {
-		if err := t.attachLibrary("request URI", m); err != nil {
-			return err
-		}
-	}
+	t.cookies, _ = bpf.BPFHelperIsSupported(bpf.BPFProgTypeKprobe, bpf.BPFFuncGetAttachCookie)
 
 	if t.ring, err = t.module.InitRingBuf("events", t.events); err != nil {
 		return fmt.Errorf("init ring buffer: %w", err)
@@ -308,45 +272,6 @@ func includeSlots(paths []string) []byte {
 	return slots
 }
 
-func (t *Tracer) attachInitial() error {
-	switch t.cfg.AttachMode {
-	case AttachModeGlobal:
-		return t.attachPID(t.cfg.PID)
-
-	case AttachModeScan:
-		t.scanning = true
-		_, _, err := t.Rescan()
-
-		return err
-
-	case AttachModeAuto:
-		if t.cfg.PID > 0 {
-			return t.attachPID(t.cfg.PID)
-		}
-		err := t.attachPID(AttachAllPIDs)
-		if err == nil {
-			return nil
-		}
-		// Most likely a position-independent PHP binary on a kernel without
-		// BPF cookie support, where libbpf cannot resolve marker addresses
-		// without knowing a process' load base.
-		t.log.Warn("global USDT attach failed, falling back to per-process scanning",
-			"error", err)
-		t.destroyLinksFor(AttachAllPIDs)
-		t.scanning = true
-		attached, _, scanErr := t.Rescan()
-		if scanErr != nil {
-			return scanErr
-		}
-		t.log.Info("attached by scanning /proc", "processes", attached)
-
-		return nil
-
-	default:
-		return fmt.Errorf("unknown attach mode %q", t.cfg.AttachMode)
-	}
-}
-
 type probe struct {
 	prog string
 	name string
@@ -367,43 +292,118 @@ func (t *Tracer) probes() []probe {
 	return probes
 }
 
-// attachPID wires every program to its USDT marker in every configured binary
-// for one pid (or AttachAllPIDs). On failure nothing stays attached.
-func (t *Tracer) attachPID(pid int) error {
-	var links []*bpf.BPFLink
+// AttachBinary attaches the request probes, and the function probes when
+// enabled, to a PHP binary for every process running it. path is where the
+// tracer reaches the file.
+//
+// A binary with USDT markers may need them attached for each process
+// instead, which perPID reports; AttachPID then does it. A binary without
+// markers gets uprobes on the functions the markers sit in.
+func (t *Tracer) AttachBinary(b *phpbin.Binary, path string) (perPID bool, err error) {
+	if !b.USDT {
+		return false, t.attachRequestUprobes(b, path)
+	}
 
-	for _, binary := range t.cfg.Binaries {
-		for _, p := range t.probes() {
-			prog, err := t.module.GetProgram(p.prog)
-			if err != nil {
-				destroyLinks(t.log, links)
-				return fmt.Errorf("find BPF program %s: %w", p.prog, err)
-			}
+	switch t.cfg.AttachMode {
+	case AttachModeScan:
+		return true, nil
 
-			link, err := prog.AttachUSDT(pid, binary, t.cfg.Provider, p.name)
-			if err != nil {
-				destroyLinks(t.log, links)
-				return fmt.Errorf("attach %s:%s in %s for pid %d (is PHP built with --enable-dtrace?): %w",
-					t.cfg.Provider, p.name, binary, pid, err)
-			}
-			links = append(links, link)
+	case AttachModeGlobal:
+		links, err := t.attachUSDT(t.uprobePID(), path)
+		if err != nil {
+			return false, err
+		}
+		t.links = append(t.links, links...)
+
+		return false, nil
+
+	default:
+		links, err := t.attachUSDT(t.uprobePID(), path)
+		if err == nil {
+			t.links = append(t.links, links...)
+			return false, nil
+		}
+		if t.cfg.PID > 0 {
+			return false, err
+		}
+		// Most likely a position-independent PHP binary on a kernel without
+		// BPF cookie support, where libbpf cannot resolve marker addresses
+		// without knowing a process' load base.
+		t.log.Warn("global USDT attach failed, attaching to each process instead",
+			"binary", path, "error", err)
+
+		return true, nil
+	}
+}
+
+// attachRequestUprobes attaches the uprobe fallback for request__startup and
+// request__shutdown.
+func (t *Tracer) attachRequestUprobes(b *phpbin.Binary, path string) error {
+	if b.Request == nil {
+		return fmt.Errorf("%s: no USDT markers and no php_request_startup", path)
+	}
+	m := *b.Request
+	m.Path = path
+	if !t.cookies && b.HasSAPIGlobals() {
+		t.log.Warn("kernel without BPF cookies on uprobes (< 5.15): requests of a PHP without USDT "+
+			"markers carry no method, script or SAPI URI", "binary", path)
+		m.Probes = append([]elfsym.Probe(nil), m.Probes...)
+		for i := range m.Probes {
+			m.Probes[i].Cookie = 0
 		}
 	}
 
-	t.links[pid] = append(t.links[pid], links...)
-	t.log.Debug("attached USDT probes", "pid", pid, "links", len(links))
+	return t.AttachUprobes("request", &m)
+}
+
+// attachUSDT attaches the USDT programs to the markers of path for pid (or
+// AttachAllPIDs). On failure nothing stays attached.
+func (t *Tracer) attachUSDT(pid int, path string) ([]*bpf.BPFLink, error) {
+	var links []*bpf.BPFLink
+	for _, p := range t.probes() {
+		prog, err := t.module.GetProgram(p.prog)
+		if err != nil {
+			destroyLinks(t.log, links)
+			return nil, fmt.Errorf("find BPF program %s: %w", p.prog, err)
+		}
+
+		link, err := prog.AttachUSDT(pid, path, t.cfg.Provider, p.name)
+		if err != nil {
+			destroyLinks(t.log, links)
+			return nil, fmt.Errorf("attach %s:%s in %s for pid %d: %w",
+				t.cfg.Provider, p.name, path, pid, err)
+		}
+		links = append(links, link)
+	}
+
+	return links, nil
+}
+
+// AttachPID attaches the USDT markers of the binary at path for one process,
+// for a binary AttachBinary could not attach globally. For a process in
+// another mount namespace path must be /proc/<pid>/root/<path in the
+// process>, which libbpf matches against the process' mappings.
+func (t *Tracer) AttachPID(pid int, path string) error {
+	links, err := t.attachUSDT(pid, path)
+	if err != nil {
+		return err
+	}
+	t.pidLinks[pid] = append(t.pidLinks[pid], links...)
+	t.log.Debug("attached USDT probes", "pid", pid, "binary", path, "links", len(links))
 
 	return nil
 }
 
-// attachQueries puts uprobes on mysqlnd. Unlike USDT markers in a PIE, a
+// DetachPID removes what AttachPID attached for pid.
+func (t *Tracer) DetachPID(pid int) {
+	destroyLinks(t.log, t.pidLinks[pid])
+	delete(t.pidLinks, pid)
+}
+
+// AttachMySQL puts uprobes on mysqlnd. Unlike USDT markers in a PIE, a
 // uprobe at a file offset works with pid -1 on every kernel, so there is no
 // per-process attach to keep in step with scanning.
-func (t *Tracer) attachQueries() error {
-	m := t.cfg.MySQL
-	if m == nil {
-		return nil
-	}
+func (t *Tracer) AttachMySQL(m *mysqlnd.Offsets) error {
 	var n int
 	for _, p := range []struct {
 		prog   string
@@ -417,7 +417,7 @@ func (t *Tracer) attachQueries() error {
 		{"uretprobe_stmt_execute", m.StmtExecute, true},
 		{"uretprobe_read_result_header", m.ReadResultHeader, true},
 	} {
-		if err := t.attachUprobe(p.prog, m.Path, p.offset, p.ret); err != nil {
+		if err := t.attachUprobe(p.prog, m.Path, p.offset, p.ret, 0); err != nil {
 			return err
 		}
 		n++
@@ -427,13 +427,9 @@ func (t *Tracer) attachQueries() error {
 	return nil
 }
 
-// attachLibrary puts uprobes on the functions of a library found by elfsym,
-// like attachQueries.
-func (t *Tracer) attachLibrary(name string, m *elfsym.Offsets) error {
-	if m == nil {
-		return nil
-	}
-
+// AttachUprobes puts uprobes on the functions of a file found by elfsym, like
+// AttachMySQL. name describes the file in logs.
+func (t *Tracer) AttachUprobes(name string, m *elfsym.Offsets) error {
 	var n int
 	for _, p := range m.Probes {
 		for _, a := range []struct {
@@ -443,142 +439,44 @@ func (t *Tracer) attachLibrary(name string, m *elfsym.Offsets) error {
 			if a.prog == "" {
 				continue
 			}
-			if err := t.attachUprobe(a.prog, m.Path, p.Offset, a.ret); err != nil {
+			if err := t.attachUprobe(a.prog, m.Path, p.Offset, a.ret, p.Cookie); err != nil {
 				return fmt.Errorf("%s: %w", p.Symbol, err)
 			}
 			n++
 		}
 	}
-	t.log.Debug("attached uprobes", "library", name, "path", m.Path, "links", n)
+	t.log.Debug("attached uprobes", "what", name, "path", m.Path, "links", n)
 
 	return nil
+}
+
+func (t *Tracer) uprobePID() int {
+	if t.cfg.PID > 0 {
+		return t.cfg.PID
+	}
+
+	return AttachAllPIDs
 }
 
 // attachUprobe attaches prog to the function at offset in path, for every
 // process or the one configured.
-func (t *Tracer) attachUprobe(name, path string, offset uint64, ret bool) error {
-	pid := AttachAllPIDs
-	if t.cfg.PID > 0 {
-		pid = t.cfg.PID
-	}
-
+func (t *Tracer) attachUprobe(name, path string, offset uint64, ret bool, cookie uint64) error {
 	prog, err := t.module.GetProgram(name)
 	if err != nil {
 		return fmt.Errorf("find BPF program %s: %w", name, err)
 	}
-	attach := prog.AttachUprobe
+	attach := prog.AttachUprobeWithOpts
 	if ret {
-		attach = prog.AttachURetprobe
+		attach = prog.AttachURetprobeWithOpts
 	}
-	link, err := attach(pid, path, offset)
+	link, err := attach(t.uprobePID(), path, offset, cookie)
 	if err != nil {
 		return fmt.Errorf("attach %s to %s+%#x: %w", name, path, offset, err)
 	}
-	t.uprobeLinks = append(t.uprobeLinks, link)
+	t.links = append(t.links, link)
 
 	return nil
 }
-
-// Rescan attaches to PHP processes that appeared since the last call and
-// detaches from those that are gone. It is a no-op outside scan mode.
-//
-// Call it from the same goroutine that drains Events.
-func (t *Tracer) Rescan() (attached, detached int, err error) {
-	if !t.scanning {
-		return 0, 0, nil
-	}
-
-	live, err := t.findProcesses()
-	if err != nil {
-		return 0, 0, err
-	}
-
-	for pid := range live {
-		if _, ok := t.links[pid]; ok {
-			continue
-		}
-		if err := t.attachPID(pid); err != nil {
-			// The process may have exited mid-scan; retry on the next pass.
-			t.log.Debug("attach to discovered process failed", "pid", pid, "error", err)
-			continue
-		}
-		attached++
-	}
-
-	for pid := range t.links {
-		if live[pid] {
-			continue
-		}
-		t.destroyLinksFor(pid)
-		detached++
-	}
-
-	return attached, detached, nil
-}
-
-// fileID identifies a file independently of the path it is reached through, so
-// a process in another mount namespace still matches.
-type fileID struct {
-	dev uint64
-	ino uint64
-}
-
-func statID(path string) (fileID, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return fileID{}, err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fileID{}, fmt.Errorf("unexpected stat type for %s", path)
-	}
-
-	return fileID{dev: uint64(st.Dev), ino: st.Ino}, nil
-}
-
-// findProcesses returns the pids whose executable is one of the configured
-// binaries, matched by inode rather than by path.
-func (t *Tracer) findProcesses() (map[int]bool, error) {
-	targets := make(map[fileID]bool, len(t.cfg.Binaries))
-	for _, binary := range t.cfg.Binaries {
-		id, err := statID(binary)
-		if err != nil {
-			return nil, fmt.Errorf("stat %s: %w", binary, err)
-		}
-		targets[id] = true
-	}
-
-	entries, err := os.ReadDir(t.cfg.ProcRoot)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", t.cfg.ProcRoot, err)
-	}
-
-	self := os.Getpid()
-	out := make(map[int]bool)
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid == self {
-			continue
-		}
-		// os.Stat follows /proc/<pid>/exe to the executable itself.
-		id, err := statID(filepath.Join(t.cfg.ProcRoot, e.Name(), "exe"))
-		if err != nil {
-			continue // exited, or not ours to look at
-		}
-		if targets[id] {
-			out[pid] = true
-		}
-	}
-
-	return out, nil
-}
-
-// Scanning reports whether per-process discovery is active, i.e. whether
-// Rescan needs to be called periodically.
-func (t *Tracer) Scanning() bool { return t.scanning }
-
-// AttachedProcesses returns how many pids currently have probes attached.
-func (t *Tracer) AttachedProcesses() int { return len(t.links) }
 
 // Events returns the channel of raw ring buffer records. It is closed when the
 // tracer shuts down.
@@ -603,20 +501,15 @@ func (t *Tracer) Close() {
 // releaseUnstarted tears down everything except the ring buffer. It is safe to
 // call once, from Close or from the New error path.
 func (t *Tracer) releaseUnstarted() {
-	for pid := range t.links {
-		t.destroyLinksFor(pid)
+	for pid := range t.pidLinks {
+		t.DetachPID(pid)
 	}
-	destroyLinks(t.log, t.uprobeLinks)
-	t.uprobeLinks = nil
+	destroyLinks(t.log, t.links)
+	t.links = nil
 	if t.module != nil {
 		t.module.Close()
 		t.module = nil
 	}
-}
-
-func (t *Tracer) destroyLinksFor(pid int) {
-	destroyLinks(t.log, t.links[pid])
-	delete(t.links, pid)
 }
 
 func destroyLinks(log *slog.Logger, links []*bpf.BPFLink) {

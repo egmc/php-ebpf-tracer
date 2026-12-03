@@ -31,5 +31,13 @@ RUN --mount=type=cache,target=/go/pkg/mod \
  && file build/php-ebpf-tracer \
  && ./build/php-ebpf-tracer -version
 
+# Container image for Kubernetes and the like (--target image): the static
+# binary and the CA certificates for TLS to an OTLP endpoint, nothing else.
+FROM scratch AS image
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /src/build/php-ebpf-tracer /php-ebpf-tracer
+ENTRYPOINT ["/php-ebpf-tracer"]
+
+# Default target: the release archives, exported with --output type=local.
 FROM scratch
 COPY --from=build /src/dist/ /

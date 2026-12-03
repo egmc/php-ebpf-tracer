@@ -228,7 +228,11 @@ func (r *Request) TraceID() [16]byte {
 // SAPI's request URI otherwise.
 func (r *Request) Path() string {
 	if r.RequestURI == "" {
-		return r.URI
+		// The SAPI's URI: the script name under php-fpm, but the request
+		// target, query included, under the built-in web server, which
+		// registers REQUEST_URI through another function.
+		path, _, _ := strings.Cut(r.URI, "?")
+		return path
 	}
 
 	return splitRequestURI(r.RequestURI).path

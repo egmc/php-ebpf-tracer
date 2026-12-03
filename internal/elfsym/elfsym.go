@@ -31,8 +31,12 @@ type Probe struct {
 	// Offset is the function's file offset, which is what a uprobe attaches
 	// to.
 	Offset uint64
+	// Addr is the function's address in the file's own address space.
+	Addr   uint64
 	Entry  string
 	Return string
+	// Cookie, when not zero, is handed to the programs as their BPF cookie.
+	Cookie uint64
 }
 
 // Offsets are the functions found in Path.
@@ -82,10 +86,34 @@ func Resolve(path string, fns []Function) (*Offsets, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %s: %w", path, fn.Symbol, err)
 		}
-		o.Probes = append(o.Probes, Probe{Symbol: fn.Symbol, Offset: off, Entry: fn.Entry, Return: fn.Return})
+		o.Probes = append(o.Probes, Probe{Symbol: fn.Symbol, Offset: off, Addr: addr, Entry: fn.Entry, Return: fn.Return})
 	}
 
 	return o, nil
+}
+
+// ObjectAddr returns the address of the data object called name in the file
+// at path, from its dynamic symbols or its full symbol table.
+func ObjectAddr(path, name string) (uint64, error) {
+	f, err := elf.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	for _, get := range []func() ([]elf.Symbol, error){f.DynamicSymbols, f.Symbols} {
+		syms, err := get()
+		if err != nil {
+			continue
+		}
+		for _, s := range syms {
+			if s.Name == name && elf.ST_TYPE(s.Info) == elf.STT_OBJECT && s.Section != elf.SHN_UNDEF && s.Value != 0 {
+				return s.Value, nil
+			}
+		}
+	}
+
+	return 0, fmt.Errorf("%s: %s not found", path, name)
 }
 
 // funcSymbols returns the address of every function defined in the dynamic

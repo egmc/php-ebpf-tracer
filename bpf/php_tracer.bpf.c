@@ -188,10 +188,11 @@ static __always_inline void fill_hdr(struct php_ev_hdr *h, __u8 type, __u64 id,
 	h->trace_id_lo = st->trace_id_lo;
 }
 
-SEC("usdt")
-int BPF_USDT(usdt_request_startup, long file, long uri, long method)
+/* Starts a request: file, uri and method are char * in the traced process
+ * (SG(request_info).path_translated, request_uri and request_method), any
+ * of which may be 0. */
+static __always_inline int request_start(__u64 id, long file, long uri, long method)
 {
-	__u64 id = bpf_get_current_pid_tgid();
 	__u32 tgid = id >> 32;
 	__u32 zero = 0;
 	struct php_req_state *st;
@@ -238,10 +239,9 @@ int BPF_USDT(usdt_request_startup, long file, long uri, long method)
 	return 0;
 }
 
-SEC("usdt")
-int BPF_USDT(usdt_request_shutdown, long file, long uri, long method)
+/* Ends the request request_start began, with the same arguments. */
+static __always_inline int request_end(__u64 id, long file, long uri, long method)
 {
-	__u64 id = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
 	struct php_req_state *st;
 	struct php_req_event *e;
@@ -278,6 +278,79 @@ int BPF_USDT(usdt_request_shutdown, long file, long uri, long method)
 	bpf_map_delete_elem(&requests, &id);
 
 	return 0;
+}
+
+SEC("usdt")
+int BPF_USDT(usdt_request_startup, long file, long uri, long method)
+{
+	return request_start(bpf_get_current_pid_tgid(), file, uri, method);
+}
+
+SEC("usdt")
+int BPF_USDT(usdt_request_shutdown, long file, long uri, long method)
+{
+	return request_end(bpf_get_current_pid_tgid(), file, uri, method);
+}
+
+/*
+ * The same two events for a PHP built without --enable-dtrace, such as the
+ * official Docker images: uprobes on php_request_startup() and
+ * php_request_shutdown(), which the markers sit at the top of.
+ *
+ * The markers pass three fields of SG(request_info), which the SAPI fills
+ * before starting the request. Without them they are read from sapi_globals
+ * (non-ZTS builds), whose address is the probed function's plus the distance
+ * between the two in the file, handed over as the BPF cookie. Kernels without
+ * cookies (< 5.15) leave the three empty; the REQUEST_URI probe still names
+ * the span.
+ */
+extern const _Bool LINUX_HAS_BPF_COOKIE __kconfig;
+
+/* struct _sapi_globals_struct starts with void *server_context followed by
+ * sapi_request_info, whose leading fields have not moved since PHP 5:
+ * request_method, query_string, cookie_data, content_length, path_translated,
+ * request_uri. */
+#define SG_REQUEST_METHOD_OFF   (8 + 0)
+#define SG_PATH_TRANSLATED_OFF  (8 + 32)
+#define SG_REQUEST_URI_OFF      (8 + 40)
+
+static __always_inline void sapi_request_info(struct pt_regs *ctx, long *file,
+					      long *uri, long *method)
+{
+	__s64 delta;
+	__u64 sg;
+
+	*file = *uri = *method = 0;
+	if (!LINUX_HAS_BPF_COOKIE)
+		return;
+	delta = (__s64)bpf_get_attach_cookie(ctx);
+	if (!delta)
+		return;
+	/* At a uprobe the instruction pointer is the probed address. */
+	sg = PT_REGS_IP(ctx) + delta;
+	bpf_probe_read_user(method, sizeof(*method), (const void *)(sg + SG_REQUEST_METHOD_OFF));
+	bpf_probe_read_user(file, sizeof(*file), (const void *)(sg + SG_PATH_TRANSLATED_OFF));
+	bpf_probe_read_user(uri, sizeof(*uri), (const void *)(sg + SG_REQUEST_URI_OFF));
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_request_startup)
+{
+	long file, uri, method;
+
+	sapi_request_info(ctx, &file, &uri, &method);
+
+	return request_start(bpf_get_current_pid_tgid(), file, uri, method);
+}
+
+SEC("uprobe")
+int BPF_UPROBE(uprobe_request_shutdown)
+{
+	long file, uri, method;
+
+	sapi_request_info(ctx, &file, &uri, &method);
+
+	return request_end(bpf_get_current_pid_tgid(), file, uri, method);
 }
 
 /*

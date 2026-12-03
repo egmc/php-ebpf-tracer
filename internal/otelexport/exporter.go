@@ -59,6 +59,11 @@ type Config struct {
 	ServiceVersion   string
 	// ResourceAttributes are extra resource attributes as key=value strings.
 	ResourceAttributes []string
+	// ProcessAttributes, when set, returns resource attributes of the
+	// process that served a request, such as the container it runs in.
+	// They are added to the resource above, so requests of processes with
+	// different attributes are exported under different resources.
+	ProcessAttributes func(pid uint32) []attribute.KeyValue
 
 	// QueueSize bounds the spans waiting in the batch span processor. A
 	// request's spans are all handed over at once, so it should comfortably
@@ -95,17 +100,31 @@ func (c *Config) setDefaults() {
 // Exporter builds OTel spans with kernel-generated ids and hands them to a
 // BatchSpanProcessor.
 type Exporter struct {
-	cfg    Config
-	log    *slog.Logger
-	clock  monoclock.Clock
-	tp     *sdktrace.TracerProvider
-	tracer trace.Tracer
+	cfg   Config
+	log   *slog.Logger
+	clock monoclock.Clock
+	base  *resource.Resource
+	bsp   sdktrace.SpanProcessor
 
 	// mu serialises span construction because ids are injected through the
-	// provider-wide IDGenerator.
+	// provider-wide IDGenerator, and guards providers.
 	mu  sync.Mutex
 	gen *idInjector
+	// providers hold one TracerProvider per resource. They all feed bsp,
+	// which batches spans of every resource together, so a provider costs
+	// no goroutine and an idle one is simply dropped.
+	providers map[attribute.Distinct]*provider
+	lastSweep time.Time
 }
+
+type provider struct {
+	tracer   trace.Tracer
+	lastUsed time.Time
+}
+
+// providerIdle is how long a resource's provider is kept without requests,
+// e.g. after its container went away.
+const providerIdle = 10 * time.Minute
 
 // New builds the OTLP exporter and tracer provider.
 func New(ctx context.Context, cfg Config) (*Exporter, error) {
@@ -133,24 +152,61 @@ func newWith(ctx context.Context, cfg Config, spanExporter sdktrace.SpanExporter
 		batchOpts = append(batchOpts, sdktrace.WithMaxQueueSize(cfg.QueueSize))
 	}
 
-	gen := &idInjector{}
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(spanExporter, batchOpts...),
-		sdktrace.WithResource(res),
-		sdktrace.WithIDGenerator(gen),
-		// Sampling already happened in the aggregator, based on the
-		// request__startup/request__shutdown delta.
-		sdktrace.WithSampler(sdktrace.AlwaysSample()),
-	)
-
 	return &Exporter{
-		cfg:    cfg,
-		log:    cfg.Logger,
-		clock:  cfg.Clock,
-		tp:     tp,
-		tracer: tp.Tracer(instrumentationName),
-		gen:    gen,
+		cfg:       cfg,
+		log:       cfg.Logger,
+		clock:     cfg.Clock,
+		base:      res,
+		bsp:       sdktrace.NewBatchSpanProcessor(spanExporter, batchOpts...),
+		gen:       &idInjector{},
+		providers: map[attribute.Distinct]*provider{},
 	}, nil
+}
+
+// tracerFor returns the tracer of the resource of the process pid. Called
+// with mu held.
+func (e *Exporter) tracerFor(pid uint32, now time.Time) trace.Tracer {
+	var attrs []attribute.KeyValue
+	if e.cfg.ProcessAttributes != nil {
+		attrs = e.cfg.ProcessAttributes(pid)
+	}
+	set := attribute.NewSet(attrs...)
+	key := set.Equivalent()
+
+	if now.Sub(e.lastSweep) > providerIdle/10 {
+		e.lastSweep = now
+		for k, p := range e.providers {
+			if now.Sub(p.lastUsed) > providerIdle {
+				delete(e.providers, k)
+			}
+		}
+	}
+
+	p, ok := e.providers[key]
+	if !ok {
+		res := e.base
+		if set.Len() > 0 {
+			merged, err := resource.Merge(e.base, resource.NewSchemaless(set.ToSlice()...))
+			if err != nil {
+				e.log.Warn("merge process resource attributes", "error", err)
+			} else {
+				res = merged
+			}
+		}
+		tp := sdktrace.NewTracerProvider(
+			sdktrace.WithSpanProcessor(e.bsp),
+			sdktrace.WithResource(res),
+			sdktrace.WithIDGenerator(e.gen),
+			// Sampling already happened in the aggregator, based on the
+			// request__startup/request__shutdown delta.
+			sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		)
+		p = &provider{tracer: tp.Tracer(instrumentationName)}
+		e.providers[key] = p
+	}
+	p.lastUsed = now
+
+	return p.tracer
 }
 
 func newSpanExporter(ctx context.Context, cfg Config) (sdktrace.SpanExporter, error) {
@@ -244,10 +300,12 @@ func (e *Exporter) Export(r *pipeline.Request) {
 		traceID = randomTraceID()
 	}
 
+	tracer := e.tracerFor(r.PID, time.Now())
+
 	e.gen.traceID = traceID
 	e.gen.spanID = spanIDFrom(r.RootSpanID)
 
-	rootCtx, root := e.tracer.Start(context.Background(), r.RootName(),
+	rootCtx, root := tracer.Start(context.Background(), r.RootName(),
 		trace.WithNewRoot(),
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithTimestamp(e.clock.Time(r.StartNS)),
@@ -287,7 +345,7 @@ func (e *Exporter) Export(r *pipeline.Request) {
 		}
 
 		e.gen.spanID = spanIDFrom(s.SpanID)
-		childCtx, span := e.tracer.Start(parentCtx, name,
+		childCtx, span := tracer.Start(parentCtx, name,
 			trace.WithSpanKind(kind),
 			trace.WithTimestamp(e.clock.Time(s.StartNS)),
 			trace.WithAttributes(attrs...),
@@ -405,14 +463,14 @@ func (e *Exporter) queryNameAndAttributes(s *pipeline.Span) (string, []attribute
 	return name, attrs
 }
 
-// Shutdown flushes pending spans and tears the provider down.
+// Shutdown flushes pending spans and stops the exporter.
 func (e *Exporter) Shutdown(ctx context.Context) error {
-	return e.tp.Shutdown(ctx)
+	return e.bsp.Shutdown(ctx)
 }
 
 // ForceFlush pushes buffered spans out immediately.
 func (e *Exporter) ForceFlush(ctx context.Context) error {
-	return e.tp.ForceFlush(ctx)
+	return e.bsp.ForceFlush(ctx)
 }
 
 // idInjector feeds pre-computed ids to the SDK. The SDK calls NewIDs/NewSpanID

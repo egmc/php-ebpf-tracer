@@ -2,7 +2,9 @@
 
 PHP の DTrace/USDT プローブを eBPF から拾って、リクエスト単位の分散トレースを
 OTLP で送信する自動計装エージェントです。PHP 側にはエクステントションもコード変更も
-不要で、必要なのは `--enable-dtrace` 付きでビルドされた PHP だけです。
+不要です。`--enable-dtrace` 付きでビルドされた PHP なら関数単位まで、公式 Docker
+イメージのような dtrace なしの PHP でもリクエスト・SQL・memcached・HTTP の単位で
+トレースできます。ホストの PHP も、コンテナ (Kubernetes) の PHP も対象にできます。
 
 ```
   php (--enable-dtrace)                 kernel                    php-ebpf-tracer (Go)
@@ -36,6 +38,13 @@ OTLP で送信する自動計装エージェントです。PHP 側にはエク�
   メソッド・URL・ステータス付きのスパンとして送ります。
 - **リクエストのパス**: `$_SERVER` を作る PHP の関数に uprobe を張り、`REQUEST_URI` から
   リクエストスパンの名前を `GET /todos/3/toggle` のように付けます (`-request-uri`、既定で有効)。
+- **dtrace なしの PHP にも対応**: USDT プローブのない PHP (公式 Docker イメージなど) では
+  `php_request_startup` / `php_request_shutdown` に uprobe を張ってリクエストスパンを作ります
+  ([dtrace なしの PHP (uprobe モード)](#dtrace-なしの-php-uprobe-モード))。
+- **コンテナ / Kubernetes**: `-discover-exe php-fpm*` のように実行ファイル名で PHP プロセスを
+  見つけ、コンテナ内のバイナリやライブラリにも `/proc/<pid>/root` 経由でアタッチします。
+  リクエストのリソースには `container.id` と `k8s.pod.uid` を付けます
+  ([コンテナと Kubernetes](#コンテナと-kubernetes))。
 - **ID はカーネルで採番**: trace id / span id を BPF 側で生成し、Go 側は
   そのまま OTel スパンに載せます。
 
@@ -45,8 +54,8 @@ OTLP で送信する自動計装エージェントです。PHP 側にはエク�
 | --- | --- |
 | OS | Linux (macOS では後述の Docker 経由で動かします) |
 | カーネル | 5.8 以上 (BPF ring buffer)。BTF は不要です |
-| 権限 | root もしくは `CAP_BPF` + `CAP_PERFMON`。コンテナなら `--privileged` |
-| PHP | `./configure --enable-dtrace` でビルドされたもの |
+| 権限 | root。capability で絞るなら [コンテナと Kubernetes](#コンテナと-kubernetes) を参照 |
+| PHP | 関数スパンには `./configure --enable-dtrace` でビルドされたもの。それ以外の PHP はリクエスト単位 ([uprobe モード](#dtrace-なしの-php-uprobe-モード)) |
 | 環境変数 | PHP プロセス側に **`USE_ZEND_DTRACE=1`** (関数プローブに必須) |
 
 ### PHP 側で必要な 2 つの準備
@@ -201,12 +210,18 @@ gcx resources push -p examples/grafana
 
 ## 主なオプション
 
+すべてのフラグは環境変数 `PHP_TRACER_<フラグ名>` でも指定できます。フラグ名は大文字にして
+`-` を `_` にします (`-trace-curl` → `PHP_TRACER_TRACE_CURL=true`)。複数指定できるフラグは
+カンマ区切りです (`PHP_TRACER_DISCOVER_EXE=php-fpm*,php`)。コマンドラインの指定が優先です。
+`-service-name` は `OTEL_SERVICE_NAME` も見ます (`PHP_TRACER_SERVICE_NAME` が優先)。
+
 | フラグ | 既定値 | 説明 |
 | --- | --- | --- |
-| `-binary` | `/usr/local/bin/php` | USDT ノートを持つ実行ファイル。複数指定可 (`php` と `php-fpm` など) |
-| `-pid` | `-1` | 特定プロセスだけを対象にする。`-1` で全プロセス |
-| `-attach-mode` | `auto` | `global` (pid=-1 で一括) / `scan` (`/proc` を走査して個別アタッチ) / `auto` (global を試して失敗したら scan) |
-| `-scan-interval` | `3s` | scan モードで新しい PHP プロセスを探す間隔 |
+| `-binary` | `/usr/local/bin/php` (`-discover-exe` 指定時はなし) | トレースする PHP の実行ファイル (`php`, `php-fpm`) か `libphp.so`。起動時にアタッチする。複数指定可 |
+| `-discover-exe` | (なし) | 実行ファイル名がこのパターン (`php-fpm*` など) に一致するプロセスもトレースする。コンテナ内のプロセスも対象。カンマ区切りか複数指定 ([コンテナと Kubernetes](#コンテナと-kubernetes)) |
+| `-pid` | `-1` | 特定プロセスだけを対象にする (ホスト側の PID)。`-1` で全プロセス |
+| `-attach-mode` | `auto` | USDT プローブの張り方。`global` (バイナリごとに一括) / `scan` (プロセスごと) / `auto` (global を試して失敗したらプロセスごと) |
+| `-scan-interval` | `3s` | 新しい PHP プロセス・バイナリ・ライブラリを探す間隔 |
 | `-min-duration` | `100ms` | **送信判定の閾値**。`request__shutdown - request__startup` がこれ以上のものだけ送る。`0` で全送信 |
 | `-min-span` | `0` | これより短い関数スパンをバッファに積む前に捨てる (子は生存する祖先に付け替え)。捨てたスパンは `-max-spans` に数えない |
 | `-max-depth` | `32` (`-include-path` 指定時は `128`) | この深さより深い呼び出しはスパンにしない。深さは `-include-path` の対象外の呼び出しも含めて数える。カーネルが追跡できるのは 128 までで、それより大きくしても効果はない |
@@ -216,12 +231,12 @@ gcx resources push -p examples/grafana
 | `-export-queue-size` | `4 × -max-spans` (最低 2048) | OTLP エクスポータが送信待ちで抱えられるスパン数。溢れた分は SDK が捨てる |
 | `-trace-functions` | `true` | `false` にすると関数プローブを張らず、リクエストスパンだけにする |
 | `-trace-mysql` | `false` | mysqlnd 経由の MySQL クエリをスパンにする ([MySQL クエリ](#mysql-クエリ)) |
-| `-mysqlnd` | (自動検出) | mysqlnd.so のパス。mysqlnd が PHP に静的リンクされているならその実行ファイル |
+| `-mysqlnd` | (自動検出) | mysqlnd.so のパス。mysqlnd が PHP に静的リンクされているならその実行ファイル。省略時はトレース中のプロセスが読み込んでいるものを使う |
 | `-mysql-raw-query` | `false` | SQL をそのまま送る。既定では文字列・数値リテラルを `?` に置き換える |
 | `-trace-memcached` | `false` | memcached 拡張のコマンドをスパンにする ([memcached コマンド](#memcached-コマンド)) |
-| `-libmemcached` | (自動検出) | memcached 拡張がリンクしている libmemcached.so のパス |
+| `-libmemcached` | (自動検出) | memcached 拡張がリンクしている libmemcached.so のパス。省略時はトレース中のプロセスが読み込んでいるものを使う |
 | `-trace-curl` | `false` | curl 拡張の HTTP リクエストをスパンにする ([HTTP リクエスト (curl)](#http-リクエスト-curl)) |
-| `-libcurl` | (自動検出) | curl 拡張がリンクしている libcurl.so のパス |
+| `-libcurl` | (自動検出) | curl 拡張がリンクしている libcurl.so のパス。省略時はトレース中のプロセスが読み込んでいるものを使う |
 | `-curl-raw-url` | `false` | URL のクエリの値をそのまま送る。既定では `REDACTED` に置き換える |
 | `-request-uri` | `true` | リクエストスパンの名前とパスを `REQUEST_URI` から取る ([リクエストスパンの名前](#リクエストスパンの名前)) |
 | `-request-raw-query` | `false` | リクエストのクエリの値をそのまま送る。既定では `REDACTED` に置き換える |
@@ -231,6 +246,8 @@ gcx resources push -p examples/grafana
 | `-otlp-header` | (なし) | 追加ヘッダ `key=value`。複数指定可 |
 | `-otlp-basic-auth-user` | (空) | Basic 認証のユーザー (`PHP_TRACER_OTLP_BASIC_AUTH_USER`)。パスワードは環境変数 `PHP_TRACER_OTLP_BASIC_AUTH_PASSWORD` からのみ読む |
 | `-service-name` | `php` | `service.name` |
+| `-resource-attribute` | (なし) | 追加のリソース属性 `key=value`。複数指定可 |
+| `-container-attributes` | `true` | コンテナで動くプロセスのリクエストに `container.id` と `k8s.pod.uid` を付ける (cgroup から読む) |
 | `-max-request-age` | `1m` | `request__shutdown` が来ないリクエストのバッファを捨てるまでの時間 |
 
 ## 対象ファイルの絞り込み
@@ -272,7 +289,7 @@ sudo ./build/php-ebpf-tracer -binary /usr/sbin/php-fpm8.5 -trace-mysql
 
 mysqlnd には USDT がなく、ディストリビューションのパッケージはシンボルも
 落としてありますが、メソッドテーブル (`mysqlnd_mysqlnd_conn_data_methods`,
-`mysqlnd_mysqlnd_command_methods`) は公開シンボルです。起動時にテーブルの
+`mysqlnd_mysqlnd_command_methods`) は公開シンボルです。アタッチ時にテーブルの
 該当スロットを `R_*_RELATIVE` 再配置から読み、関数のファイルオフセットに
 uprobe を張ります。
 
@@ -443,22 +460,86 @@ URL とメソッドは `curl_easy_setopt` (`CURLOPT_URL`, `CURLOPT_CUSTOMREQUEST
 
 ## アタッチ方式 (global と scan)
 
-PHP バイナリが PIE (`Type: DYN`) の場合、**カーネル 5.15 未満では
-pid を指定しない一括アタッチができません** (libbpf が BPF cookie なしでは
+uprobe はプロセスではなくファイル (inode) に張られるので、トレーサは PHP バイナリと
+ライブラリをファイルごとに 1 回だけアタッチし、それを実行する全プロセス (後から起動する
+ものも含む) が対象になります。
+
+PHP バイナリが PIE (`Type: DYN`) の場合、**カーネル 5.15 未満では USDT プローブを
+pid を指定せずに一括アタッチできません** (libbpf が BPF cookie なしでは
 プロセスのロードベースを解決できないため)。`-attach-mode auto` が既定で、
-まず pid=-1 を試し、拒否されたら `/proc` を走査して 1 プロセスずつ
-アタッチする scan モードに自動で切り替わります。
+まず一括アタッチを試し、拒否されたバイナリだけ 1 プロセスずつアタッチします。
 
-scan モードでは `-scan-interval` ごとに `/proc/<pid>/exe` の inode を
-対象バイナリと突き合わせ、増えたプロセスにはアタッチし、消えたプロセスの
-link は破棄します。inode で照合しているのでマウント名前空間が違っても
-一致します。コンテナから使う場合はホストの `/proc` が見える必要があるため、
-`pid: host` (compose) もしくは `--pid=host` を付けてください。
+`-scan-interval` ごとに `/proc` を走査し、対象のプロセス (`-binary` を実行しているか、
+`-discover-exe` に名前が一致するもの) を探します。新しいプロセスが読み込んでいる
+PHP バイナリとライブラリ (`/proc/<pid>/maps`) のうち未知のものをアタッチし、
+プロセスごとのアタッチが必要なものは張り、消えたプロセスの link は破棄します。
+ファイルは `/proc/<pid>/maps` が示すデバイスと inode で区別するので、同じファイルに
+二重にアタッチすることはありません。コンテナから使う場合はホストの `/proc` が見える
+必要があるため、`pid: host` (compose)、`--pid=host`、`hostPID: true` (Kubernetes) を
+付けてください。
 
-scan モードの弱点はスキャン間隔より短命なプロセスを取りこぼすことです。
+プロセスごとのアタッチの弱点はスキャン間隔より短命なプロセスを取りこぼすことです。
 php-fpm や `php -S` のような常駐プロセスなら問題になりません。
 短命な CLI プロセスを確実に拾いたい場合はカーネル 5.15 以上を使うか、
 PHP を non-PIE でビルドしてください。
+
+## dtrace なしの PHP (uprobe モード)
+
+USDT プローブのない PHP (`--enable-dtrace` なしのビルド。公式 Docker イメージ `php:*` も
+これです) には、プローブの代わりに `php_request_startup` / `php_request_shutdown` に
+uprobe を張ってリクエストスパンを作ります。どちらを使うかはバイナリごとに自動で決まり、
+ログの `attached PHP binary ... probes=usdt|uprobe` で確認できます。
+
+- リクエストのメソッド・スクリプト・URI は、USDT プローブが渡すのと同じ
+  `SG(request_info)` を `sapi_globals` から読みます。`sapi_globals` の位置は BPF cookie で
+  渡すので、カーネル 5.15 以上が必要です (それ未満ではこの 3 つが空になり、名前は
+  `REQUEST_URI` のプローブで付きます)。ZTS ビルドでは `sapi_globals` がスレッドごとなので
+  読めません。
+- MySQL・memcached・HTTP (curl) のスパン、リクエストのパスは USDT のときと同じです。
+  公式イメージは `strip` されていますが、使う関数とテーブルは公開シンボルなので見つかります。
+  mysqlnd は PHP 本体に組み込まれています。
+- **関数スパンは出ません**。PHP 7 以降の VM はユーザー関数の呼び出しで C の関数を
+  呼ばないため、`--enable-dtrace` と `USE_ZEND_DTRACE=1` が必要です。
+
+## コンテナと Kubernetes
+
+`-discover-exe` を使うと、トレーサ 1 つでノード上のコンテナの PHP をまとめて
+トレースできます。各コンテナの PHP バイナリと、それが読み込んでいる libcurl などは
+`/proc/<pid>/root/...` 経由で読み、そのファイルにアタッチします。
+
+```sh
+sudo ./build/php-ebpf-tracer -discover-exe 'php-fpm*,php' -trace-mysql -trace-curl \
+    -otlp-endpoint collector:4317
+```
+
+リクエストのリソースには、プロセスの cgroup から読んだ `container.id` と
+(Kubernetes では) `k8s.pod.uid` を付けます (`-container-attributes`)。トレーサは
+Kubernetes API を使わないので、Pod 名・namespace・Deployment・ラベルは OpenTelemetry
+Collector の `k8sattributes` プロセッサで付けてください。`service.name` も Collector で
+Pod のラベルなどから決めます。設定例は `deploy/kubernetes/otel-collector.yaml` にあります。
+php-fpm は起動時にプロセスタイトルを書き換えるときに環境変数の領域を消すため、
+トレーサが PHP プロセスの `OTEL_SERVICE_NAME` を読むことはできません。
+
+`deploy/kubernetes/daemonset.yaml` が DaemonSet のマニフェストです。イメージは
+`docker/release.Dockerfile` の `image` ターゲットで、タグを打つと CI が
+`ghcr.io/egmc/php-ebpf-tracer:<tag>` に push します。
+
+```sh
+docker buildx build -f docker/release.Dockerfile --target image -t php-ebpf-tracer .
+```
+
+必要な権限:
+
+| 設定 | 理由 |
+| --- | --- |
+| `hostPID: true` | ほかの Pod のプロセスを `/proc` で見つけるため |
+| `CAP_BPF` | BPF プログラムとマップのロード |
+| `CAP_PERFMON` | uprobe・USDT のアタッチ |
+| `CAP_SYS_ADMIN` | 全プロセス向け (pid=-1) の uprobe。Ubuntu 22.04 (カーネル 5.15) では `CAP_PERFMON` だけでは `perf_event_open` が拒否された |
+| `CAP_SYS_PTRACE` | ほかのユーザーのプロセスの `/proc/<pid>/maps`、`/proc/<pid>/root` を読むため |
+| `CAP_DAC_READ_SEARCH` | ほかのコンテナの PHP バイナリ・ライブラリを読むため |
+| `CAP_SYS_RESOURCE` | カーネル 5.11 未満で memlock の上限を外すため |
+| `seccompProfile: Unconfined` | コンテナランタイムの既定の seccomp プロファイルが `bpf()` や `perf_event_open()` を拒否することがあるため |
 
 ## 設計メモ
 
@@ -517,9 +598,14 @@ internal/elfsym/        共有ライブラリの公開シンボルから uprobe 
 internal/libmemcached/  memcached のプローブを張る libmemcached の関数
 internal/libcurl/       HTTP のプローブを張る libcurl の関数
 internal/requesturi/    REQUEST_URI のプローブを張る PHP の関数
+internal/phpbin/        PHP バイナリの USDT プローブの有無と uprobe モードで張る関数 (cgo なし)
+internal/procfs/        /proc からプロセスの実行ファイル・マップ・コンテナを読む (cgo なし)
+internal/targets/       トレースするプロセスを見つけ、バイナリとライブラリをファイルごとにアタッチする (cgo なし)
+internal/procattr/      プロセスのリソース属性 (container.id, k8s.pod.uid) (cgo なし)
 internal/monoclock/     CLOCK_MONOTONIC → 壁時計の変換
 cmd/php-ebpf-tracer/    CLI
-docker/                 PHP (dtrace 有効) とトレーサのイメージ、静的リリースビルド (release.Dockerfile)
+docker/                 PHP (dtrace 有効) とトレーサのイメージ、静的リリースビルドとコンテナイメージ (release.Dockerfile)
+deploy/kubernetes/      DaemonSet のマニフェストと OpenTelemetry Collector の設定例
 scripts/dist.sh         リリースアーカイブの作成 (サードパーティのライセンスと libelf のソースを同梱)
 LICENSES/               BPF プログラムのライセンス本文と Apache-2.0
 examples/               デモアプリと負荷生成スクリプト

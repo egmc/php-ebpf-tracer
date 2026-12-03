@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -551,5 +552,54 @@ func TestExportRequestURI(t *testing.T) {
 			a["php.sapi.request_uri"] != "/index.php" || a["php.request_uri.truncated"] != "true" {
 			t.Errorf("raw=%v attributes = %v", raw, a)
 		}
+	}
+}
+
+// Requests of processes in different containers are exported under
+// different resources, each the configured one plus the process' attributes.
+func TestExportProcessResources(t *testing.T) {
+	ctx := context.Background()
+	sink := tracetest.NewInMemoryExporter()
+
+	byPID := map[uint32][]attribute.KeyValue{
+		1: {attribute.String("container.id", "aaa"), attribute.String("k8s.pod.uid", "pod-a")},
+		2: {attribute.String("container.id", "bbb")},
+	}
+	exp, err := newWith(ctx, Config{
+		ServiceName:       "php-test",
+		ProcessAttributes: func(pid uint32) []attribute.KeyValue { return byPID[pid] },
+	}, sink)
+	if err != nil {
+		t.Fatalf("newWith: %v", err)
+	}
+	t.Cleanup(func() { _ = exp.Shutdown(ctx) })
+
+	for i, pid := range []uint32{1, 2, 3, 1} {
+		exp.Export(&pipeline.Request{PID: pid, TraceIDLo: uint64(i + 1), RootSpanID: uint64(i + 1),
+			StartNS: 1, EndNS: 2, URI: "/", Method: "GET"})
+	}
+	if err := exp.ForceFlush(ctx); err != nil {
+		t.Fatalf("ForceFlush: %v", err)
+	}
+
+	spans := sink.GetSpans()
+	if len(spans) != 4 {
+		t.Fatalf("got %d spans, want 4", len(spans))
+	}
+	for i, want := range []string{"aaa", "bbb", "", "aaa"} {
+		res := spans[i].Resource
+		got, _ := res.Set().Value("container.id")
+		if got.AsString() != want {
+			t.Errorf("span %d: container.id = %q, want %q", i, got.AsString(), want)
+		}
+		if name, _ := res.Set().Value("service.name"); name.AsString() != "php-test" {
+			t.Errorf("span %d: service.name = %q", i, name.AsString())
+		}
+	}
+	if spans[0].Resource != spans[3].Resource {
+		t.Error("two requests of the same container got different resources")
+	}
+	if len(exp.providers) != 3 {
+		t.Errorf("%d providers, want 3", len(exp.providers))
 	}
 }

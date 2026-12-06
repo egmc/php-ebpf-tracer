@@ -134,7 +134,7 @@ type options struct {
 	traceFunctions bool
 	maxDepth       uint
 	bpfMinFunc     time.Duration
-	includePaths   stringList
+	includePaths   commaList
 
 	traceMySQL bool
 	mysqlnd    string
@@ -211,7 +211,7 @@ func parseFlags() (*options, error) {
 
 	flag.Var(&o.includePaths, "include-path",
 		"only produce spans for functions defined in files under this directory, e.g. /var/www/app/src; "+
-			"matched in the kernel, repeatable (default: every file)")
+			"matched in the kernel, comma-separated or repeated (default: every file)")
 
 	flag.BoolVar(&o.traceMySQL, "trace-mysql", false,
 		"report MySQL queries made through mysqlnd (mysqli, PDO) as spans, using uprobes on mysqlnd")
@@ -286,8 +286,8 @@ func parseFlags() (*options, error) {
 		o.queueSize = max(4*o.maxSpans, 2048)
 	}
 
-	o.includePaths = dirPrefixes(o.includePaths)
-	if len(o.includePaths) > 0 && !flagSet("max-depth") {
+	o.includePaths.stringList = dirPrefixes(o.includePaths.stringList)
+	if len(o.includePaths.stringList) > 0 && !flagSet("max-depth") {
 		// Frameworks call into the application from deep inside their own
 		// code, so the default of 32 cuts off the very calls asked for.
 		// Skipped frames produce no spans, so tracking up to the limit of
@@ -397,7 +397,7 @@ func run() error {
 		TraceFunctions:  o.traceFunctions,
 		MaxDepth:        uint32(o.maxDepth),
 		MinFuncDuration: o.bpfMinFunc,
-		IncludePaths:    o.includePaths,
+		IncludePaths:    o.includePaths.stringList,
 		Logger:          log,
 	})
 	if err != nil {

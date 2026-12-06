@@ -1,10 +1,12 @@
 // Command php-ebpf-tracer auto-instruments PHP through its USDT (DTrace)
 // markers using eBPF, and exports the result as OpenTelemetry traces over
-// OTLP.
+// OTLP. A PHP built without --enable-dtrace gets request spans through
+// uprobes instead, without function spans.
 //
-// Requires a PHP built with --enable-dtrace, a Linux kernel with BPF ring
-// buffer support (>= 5.8) and CAP_BPF/CAP_PERFMON (in practice: root or
-// --privileged).
+// Requires a Linux kernel with BPF ring buffer support (>= 5.8) and
+// CAP_BPF/CAP_PERFMON (in practice: root or --privileged). Every flag can
+// also be set through the environment as PHP_TRACER_<FLAG>, e.g.
+// PHP_TRACER_TRACE_CURL=true for -trace-curl.
 package main
 
 import (
@@ -20,17 +22,17 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/egmc/php-ebpf-tracer/internal/bpfobj"
 	"github.com/egmc/php-ebpf-tracer/internal/bpftracer"
-	"github.com/egmc/php-ebpf-tracer/internal/elfsym"
 	"github.com/egmc/php-ebpf-tracer/internal/event"
-	"github.com/egmc/php-ebpf-tracer/internal/libcurl"
-	"github.com/egmc/php-ebpf-tracer/internal/libmemcached"
 	"github.com/egmc/php-ebpf-tracer/internal/monoclock"
-	"github.com/egmc/php-ebpf-tracer/internal/mysqlnd"
 	"github.com/egmc/php-ebpf-tracer/internal/otelexport"
 	"github.com/egmc/php-ebpf-tracer/internal/pipeline"
-	"github.com/egmc/php-ebpf-tracer/internal/requesturi"
+	"github.com/egmc/php-ebpf-tracer/internal/procattr"
+	"github.com/egmc/php-ebpf-tracer/internal/procfs"
+	"github.com/egmc/php-ebpf-tracer/internal/targets"
 )
 
 type stringList []string
@@ -41,6 +43,60 @@ func (s *stringList) Set(v string) error {
 	*s = append(*s, v)
 
 	return nil
+}
+
+// commaList is a stringList whose values may also be comma-separated.
+type commaList struct{ stringList }
+
+func (s *commaList) Set(v string) error {
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			s.stringList = append(s.stringList, item)
+		}
+	}
+
+	return nil
+}
+
+// envPrefix names the environment variable every flag can be set through:
+// PHP_TRACER_ followed by the flag's name in upper case, dashes turned into
+// underscores.
+const envPrefix = "PHP_TRACER_"
+
+func envName(flagName string) string {
+	return envPrefix + strings.ToUpper(strings.ReplaceAll(flagName, "-", "_"))
+}
+
+// applyEnv sets every flag not given on the command line from its
+// environment variable, when that is set. A repeatable flag takes a
+// comma-separated list.
+func applyEnv(fs *flag.FlagSet, lookup func(string) (string, bool)) error {
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+
+	var err error
+	fs.VisitAll(func(f *flag.Flag) {
+		if err != nil || given[f.Name] || f.Name == "version" {
+			return
+		}
+		v, ok := lookup(envName(f.Name))
+		if !ok || v == "" {
+			return
+		}
+		if l, isList := f.Value.(*stringList); isList {
+			c := commaList{*l}
+			if e := c.Set(v); e != nil {
+				err = e
+			}
+			*l = c.stringList
+			return
+		}
+		if e := f.Value.Set(v); e != nil {
+			err = fmt.Errorf("%s=%q: %w", envName(f.Name), v, e)
+		}
+	})
+
+	return err
 }
 
 // dirPrefixes turns the -include-path values into directory prefixes: a
@@ -68,6 +124,7 @@ type options struct {
 	bpfObject   string
 	showVersion bool
 	binaries    stringList
+	discoverExe commaList
 	provider    string
 	pid         int
 
@@ -113,6 +170,7 @@ type options struct {
 	serviceNamespace string
 	serviceVersion   string
 	resourceAttrs    stringList
+	containerAttrs   bool
 
 	logLevel string
 }
@@ -124,20 +182,24 @@ func main() {
 	}
 }
 
-func parseFlags() *options {
+func parseFlags() (*options, error) {
 	o := &options{}
 
-	flag.StringVar(&o.bpfObject, "bpf-object", os.Getenv("PHP_TRACER_BPF_OBJECT"),
+	flag.StringVar(&o.bpfObject, "bpf-object", "",
 		"load the BPF program from this php_tracer.bpf.o instead of the copy built into the binary")
 	flag.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	flag.Var(&o.binaries, "binary",
-		"PHP executable carrying the USDT notes; repeatable (default /usr/local/bin/php)")
+		"PHP executable (php, php-fpm) or libphp.so to trace, attached at startup; repeatable "+
+			"(default /usr/local/bin/php unless -discover-exe is given)")
+	flag.Var(&o.discoverExe, "discover-exe",
+		"also trace the processes whose executable's name matches this pattern, e.g. 'php-fpm*', "+
+			"in containers too; comma-separated or repeatable")
 	flag.StringVar(&o.provider, "provider", "php", "USDT provider name")
-	flag.IntVar(&o.pid, "pid", -1, "restrict tracing to this pid (-1 = all processes)")
+	flag.IntVar(&o.pid, "pid", -1, "restrict tracing to this pid, as the host sees it (-1 = all processes)")
 	flag.StringVar(&o.attachMode, "attach-mode", "auto",
-		"how to bind probes: auto, global (single pid -1 attach) or scan (discover processes via /proc)")
+		"how to bind USDT markers: auto, global (once per binary, kernel >= 5.15 for PIE) or scan (once per process)")
 	flag.DurationVar(&o.scanInterval, "scan-interval", 3*time.Second,
-		"how often to look for new PHP processes in scan mode")
+		"how often to look for new PHP processes, binaries and libraries")
 
 	flag.BoolVar(&o.traceFunctions, "trace-functions", true,
 		"attach function__entry/function__return; disable for request-level spans only")
@@ -191,24 +253,29 @@ func parseFlags() *options {
 	flag.DurationVar(&o.statsInterval, "stats-interval", 30*time.Second, "counter logging interval (0 = off)")
 	flag.DurationVar(&o.shutdownGrace, "shutdown-grace", 10*time.Second, "time allowed to flush spans on exit")
 
-	flag.StringVar(&o.otlpProtocol, "otlp-protocol", envOr("PHP_TRACER_OTLP_PROTOCOL", "grpc"),
+	flag.StringVar(&o.otlpProtocol, "otlp-protocol", "grpc",
 		"OTLP transport: grpc, http or stdout")
-	flag.StringVar(&o.otlpEndpoint, "otlp-endpoint", os.Getenv("PHP_TRACER_OTLP_ENDPOINT"),
+	flag.StringVar(&o.otlpEndpoint, "otlp-endpoint", "",
 		"OTLP endpoint as host:port or a full URL such as https://host/otlp (empty = use the OTEL_EXPORTER_OTLP_* environment variables)")
 	flag.BoolVar(&o.otlpInsecure, "otlp-insecure", true,
 		"disable TLS towards a host:port OTLP endpoint (a URL endpoint takes TLS from its scheme)")
 	flag.Var(&o.otlpHeaders, "otlp-header", "extra OTLP header as key=value; repeatable")
-	flag.StringVar(&o.otlpUser, "otlp-basic-auth-user", os.Getenv("PHP_TRACER_OTLP_BASIC_AUTH_USER"),
+	flag.StringVar(&o.otlpUser, "otlp-basic-auth-user", "",
 		"HTTP basic auth user for the OTLP endpoint; the password is read from PHP_TRACER_OTLP_BASIC_AUTH_PASSWORD")
 
 	flag.StringVar(&o.serviceName, "service-name", envOr("OTEL_SERVICE_NAME", "php"), "service.name")
 	flag.StringVar(&o.serviceNamespace, "service-namespace", "", "service.namespace")
 	flag.StringVar(&o.serviceVersion, "service-version", "", "service.version")
 	flag.Var(&o.resourceAttrs, "resource-attribute", "extra resource attribute as key=value; repeatable")
+	flag.BoolVar(&o.containerAttrs, "container-attributes", true,
+		"add container.id and k8s.pod.uid to the resource of requests served in a container, read from its cgroup")
 
-	flag.StringVar(&o.logLevel, "log-level", envOr("PHP_TRACER_LOG_LEVEL", "info"), "debug, info, warn or error")
+	flag.StringVar(&o.logLevel, "log-level", "info", "debug, info, warn or error")
 
 	flag.Parse()
+	if err := applyEnv(flag.CommandLine, os.LookupEnv); err != nil {
+		return nil, err
+	}
 
 	// Only from the environment, so the secret does not show up in ps.
 	o.otlpPassword = os.Getenv("PHP_TRACER_OTLP_BASIC_AUTH_PASSWORD")
@@ -228,11 +295,11 @@ func parseFlags() *options {
 		o.maxDepth = bpftracer.MaxStackDepth
 	}
 
-	if len(o.binaries) == 0 {
-		o.binaries = stringList{envOr("PHP_TRACER_BINARY", "/usr/local/bin/php")}
+	if len(o.binaries) == 0 && len(o.discoverExe.stringList) == 0 {
+		o.binaries = stringList{"/usr/local/bin/php"}
 	}
 
-	return o
+	return o, nil
 }
 
 // flagSet reports whether the named flag was given on the command line.
@@ -248,7 +315,10 @@ func flagSet(name string) bool {
 }
 
 func run() error {
-	o := parseFlags()
+	o, err := parseFlags()
+	if err != nil {
+		return err
+	}
 	if o.showVersion {
 		fmt.Println("php-ebpf-tracer", version)
 		return nil
@@ -284,6 +354,12 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	proc := procfs.Proc{Root: "/proc"}
+	var processAttrs func(uint32) []attribute.KeyValue
+	if o.containerAttrs {
+		processAttrs = procattr.New(proc).Attributes
+	}
+
 	exporter, err := otelexport.New(ctx, otelexport.Config{
 		Protocol:           otelexport.Protocol(o.otlpProtocol),
 		Endpoint:           o.otlpEndpoint,
@@ -293,6 +369,7 @@ func run() error {
 		ServiceNamespace:   o.serviceNamespace,
 		ServiceVersion:     o.serviceVersion,
 		ResourceAttributes: o.resourceAttrs,
+		ProcessAttributes:  processAttrs,
 		QueueSize:          o.queueSize,
 		RawQueries:         o.rawQueries,
 		RawURLs:            o.rawURLs,
@@ -311,36 +388,9 @@ func run() error {
 		}
 	}()
 
-	var mysql *mysqlnd.Offsets
-	if o.traceMySQL {
-		if mysql, err = resolveMySQL(o); err != nil {
-			return err
-		}
-	}
-
-	var memcached, curl *elfsym.Offsets
-	if o.traceMemcached {
-		if memcached, err = resolveLibrary("-trace-memcached", "-libmemcached", o.libmemcached,
-			libmemcached.Find, libmemcached.Resolve); err != nil {
-			return err
-		}
-	}
-	if o.traceCurl {
-		if curl, err = resolveLibrary("-trace-curl", "-libcurl", o.libcurl,
-			libcurl.Find, libcurl.Resolve); err != nil {
-			return err
-		}
-	}
-
-	var requestURIs []*elfsym.Offsets
-	if o.requestURI {
-		requestURIs = resolveRequestURI(o.binaries, log)
-	}
-
 	tracer, err := bpftracer.New(bpftracer.Config{
 		Object:          bpfobj.Object,
 		ObjectPath:      o.bpfObject,
-		Binaries:        o.binaries,
 		Provider:        o.provider,
 		PID:             o.pid,
 		AttachMode:      bpftracer.AttachMode(o.attachMode),
@@ -348,16 +398,33 @@ func run() error {
 		MaxDepth:        uint32(o.maxDepth),
 		MinFuncDuration: o.bpfMinFunc,
 		IncludePaths:    o.includePaths,
-		MySQL:           mysql,
-		Memcached:       memcached,
-		Curl:            curl,
-		RequestURI:      requestURIs,
 		Logger:          log,
 	})
 	if err != nil {
 		return err
 	}
 	defer tracer.Close()
+
+	procs, err := targets.New(targets.Config{
+		Proc:             proc,
+		Binaries:         o.binaries,
+		ExePatterns:      o.discoverExe.stringList,
+		PID:              o.pid,
+		RequestURI:       o.requestURI,
+		MySQL:            o.traceMySQL,
+		MySQLPath:        o.mysqlnd,
+		Memcached:        o.traceMemcached,
+		LibmemcachedPath: o.libmemcached,
+		Curl:             o.traceCurl,
+		LibcurlPath:      o.libcurl,
+		Logger:           log,
+	}, tracer)
+	if err != nil {
+		return err
+	}
+	if _, err := procs.Scan(); err != nil {
+		return fmt.Errorf("look for PHP processes: %w", err)
+	}
 
 	agg := pipeline.New(pipeline.Config{
 		MinDuration:        o.minDuration,
@@ -370,34 +437,37 @@ func run() error {
 	tracer.Start()
 
 	log.Info("tracing PHP",
-		"binaries", strings.Join(o.binaries, ","),
+		"binaries", o.binaries.String(),
+		"discover_exe", o.discoverExe.String(),
 		"provider", o.provider,
 		"pid", o.pid,
-		"scanning", tracer.Scanning(),
-		"attached_processes", tracer.AttachedProcesses(),
+		"processes", procs.Processes(),
+		"attached", fmt.Sprint(procs.Attached()),
 		"functions", o.traceFunctions,
 		"include_paths", o.includePaths.String(),
-		"mysql", mysqlPath(mysql),
-		"memcached", libraryPath(memcached),
-		"curl", libraryPath(curl),
-		"request_uri", len(requestURIs) > 0,
+		"mysql", o.traceMySQL,
+		"memcached", o.traceMemcached,
+		"curl", o.traceCurl,
+		"request_uri", o.requestURI,
+		"container_attributes", o.containerAttrs,
 		"max_depth", o.maxDepth,
 		"min_duration", o.minDuration,
 		"otlp", o.otlpProtocol,
 		"endpoint", o.otlpEndpoint,
 		"service", o.serviceName)
 
-	return loop(ctx, o, log, tracer, agg)
+	return loop(ctx, o, log, tracer, procs, agg)
 }
 
-func loop(ctx context.Context, o *options, log *slog.Logger, tracer *bpftracer.Tracer, agg *pipeline.Aggregator) error {
+func loop(ctx context.Context, o *options, log *slog.Logger, tracer *bpftracer.Tracer,
+	procs *targets.Manager, agg *pipeline.Aggregator) error {
 	sweep := time.NewTicker(o.sweepInterval)
 	defer sweep.Stop()
 
-	// In scan mode probes are bound per process, so new PHP workers have to be
-	// picked up as they appear.
+	// New processes may run binaries and libraries not seen yet, or need
+	// their USDT markers attached one by one.
 	scanInterval := o.scanInterval
-	if !tracer.Scanning() || scanInterval <= 0 {
+	if scanInterval <= 0 {
 		scanInterval = time.Hour
 	}
 	scan := time.NewTicker(scanInterval)
@@ -438,17 +508,13 @@ func loop(ctx context.Context, o *options, log *slog.Logger, tracer *bpftracer.T
 			agg.Handle(&ev, time.Now())
 
 		case <-scan.C:
-			if !tracer.Scanning() {
-				continue
-			}
-			attached, detached, err := tracer.Rescan()
+			c, err := procs.Scan()
 			if err != nil {
 				log.Warn("scan for PHP processes", "error", err)
 			}
-			if attached > 0 || detached > 0 {
-				log.Info("process attachments changed",
-					"attached", attached, "detached", detached,
-					"total", tracer.AttachedProcesses())
+			if c.Attached > 0 || c.Detached > 0 {
+				log.Debug("PHP processes changed",
+					"new", c.Attached, "gone", c.Detached, "total", procs.Processes())
 			}
 
 		case now := <-sweep.C:
@@ -478,79 +544,10 @@ func loop(ctx context.Context, o *options, log *slog.Logger, tracer *bpftracer.T
 					"memcached_commands", s.MemcachedCommands,
 					"http_requests", s.HTTPRequests,
 					"in_flight", s.InFlight,
-					"attached_processes", tracer.AttachedProcesses())
+					"processes", procs.Processes())
 			}
 		}
 	}
-}
-
-// resolveMySQL finds mysqlnd and the functions the query probes attach to.
-func resolveMySQL(o *options) (*mysqlnd.Offsets, error) {
-	path := o.mysqlnd
-	if path == "" {
-		var err error
-		if path, err = mysqlnd.Find(o.binaries); err != nil {
-			return nil, fmt.Errorf("-trace-mysql: %w (use -mysqlnd)", err)
-		}
-	}
-	offsets, err := mysqlnd.Resolve(path)
-	if err != nil {
-		return nil, fmt.Errorf("-trace-mysql: %w", err)
-	}
-
-	return offsets, nil
-}
-
-func mysqlPath(o *mysqlnd.Offsets) string {
-	if o == nil {
-		return "off"
-	}
-
-	return o.Path
-}
-
-// resolveLibrary finds a library, at path or else where find looks, and the
-// functions its probes attach to. trace and pathFlag name the flags in errors.
-func resolveLibrary(trace, pathFlag, path string,
-	find func() (string, error), resolve func(string) (*elfsym.Offsets, error)) (*elfsym.Offsets, error) {
-	if path == "" {
-		var err error
-		if path, err = find(); err != nil {
-			return nil, fmt.Errorf("%s: %w (use %s)", trace, err, pathFlag)
-		}
-	}
-	offsets, err := resolve(path)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", trace, err)
-	}
-
-	return offsets, nil
-}
-
-// resolveRequestURI finds the function that fills $_SERVER in each PHP
-// binary. The probe is on by default, so a binary without it only loses the
-// request path, with a warning.
-func resolveRequestURI(binaries []string, log *slog.Logger) []*elfsym.Offsets {
-	var out []*elfsym.Offsets
-	for _, b := range binaries {
-		o, err := requesturi.Resolve(b)
-		if err != nil {
-			log.Warn("request spans keep the SAPI's URI; pass -request-uri=false to silence this",
-				"binary", b, "error", err)
-			continue
-		}
-		out = append(out, o)
-	}
-
-	return out
-}
-
-func libraryPath(o *elfsym.Offsets) string {
-	if o == nil {
-		return "off"
-	}
-
-	return o.Path
 }
 
 func newLogger(level string) (*slog.Logger, error) {

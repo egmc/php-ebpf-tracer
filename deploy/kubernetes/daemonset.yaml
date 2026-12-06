@@ -1,0 +1,89 @@
+# php-ebpf-tracer as a DaemonSet: one tracer per node traces the PHP processes
+# of every pod on it, found by executable name (PHP_TRACER_DISCOVER_EXE).
+#
+# The tracer adds container.id and k8s.pod.uid to the resource of each
+# request; an OpenTelemetry Collector with the k8sattributes processor turns
+# them into the pod's name, namespace, deployment, labels and service.name,
+# see otel-collector.yaml next to this file.
+#
+# Before applying, set the image version and PHP_TRACER_OTLP_ENDPOINT.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: php-ebpf-tracer
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: php-ebpf-tracer
+  namespace: php-ebpf-tracer
+  labels:
+    app.kubernetes.io/name: php-ebpf-tracer
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: php-ebpf-tracer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: php-ebpf-tracer
+    spec:
+      # The PHP processes of the other pods are found in the host's /proc,
+      # and their files reached through /proc/<pid>/root.
+      hostPID: true
+      # The tracer needs no access to the Kubernetes API.
+      automountServiceAccountToken: false
+      containers:
+        - name: tracer
+          image: ghcr.io/egmc/php-ebpf-tracer:v0.4.0
+          env:
+            # Every flag can be given as PHP_TRACER_<FLAG>; lists are
+            # comma-separated.
+            - name: PHP_TRACER_DISCOVER_EXE
+              value: "php-fpm*,php,php[0-9]*"
+            - name: PHP_TRACER_OTLP_ENDPOINT
+              value: "otel-collector.observability.svc:4317"
+            - name: PHP_TRACER_TRACE_MYSQL
+              value: "true"
+            - name: PHP_TRACER_TRACE_MEMCACHED
+              value: "true"
+            - name: PHP_TRACER_TRACE_CURL
+              value: "true"
+            # service.name for requests the Collector does not rename.
+            - name: PHP_TRACER_SERVICE_NAME
+              value: "php"
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            # host.name would otherwise be the tracer pod's name.
+            - name: PHP_TRACER_RESOURCE_ATTRIBUTE
+              value: "host.name=$(NODE_NAME),k8s.node.name=$(NODE_NAME)"
+          securityContext:
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add:
+                - BPF             # load the programs and maps
+                - PERFMON         # attach uprobes and USDT markers
+                # Attaching a uprobe for every process at once (pid -1) is
+                # refused without it on some kernels (Ubuntu 22.04, 5.15),
+                # CAP_PERFMON notwithstanding.
+                - SYS_ADMIN
+                - SYS_PTRACE      # read /proc/<pid>/maps and /proc/<pid>/root of other users' processes
+                - DAC_READ_SEARCH # read the PHP binaries and libraries in other containers
+                - SYS_RESOURCE    # lift the memlock limit on kernels older than 5.11
+            # The default seccomp profiles of container runtimes only allow
+            # bpf() and perf_event_open() in some configurations.
+            seccompProfile:
+              type: Unconfined
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      tolerations:
+        - operator: Exists

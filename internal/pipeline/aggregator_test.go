@@ -557,6 +557,13 @@ func TestRootNameWithoutRequestURI(t *testing.T) {
 	if got := r.RootName(); got != "POST /index.php" {
 		t.Errorf("RootName = %q", got)
 	}
+
+	// The built-in web server's URI carries the query, which stays out of
+	// the name.
+	r = &Request{URI: "/a/1?token=secret", Method: "GET"}
+	if got := r.RootName(); got != "GET /a/1" {
+		t.Errorf("RootName = %q", got)
+	}
 }
 
 func TestSplitRequestURI(t *testing.T) {

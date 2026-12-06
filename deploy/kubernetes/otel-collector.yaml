@@ -1,0 +1,51 @@
+# Parts of an OpenTelemetry Collector (contrib) configuration that turn the
+# container.id / k8s.pod.uid php-ebpf-tracer adds into Kubernetes metadata,
+# and pick service.name from the pod. Merge them into your Collector's
+# configuration; the Collector needs a ServiceAccount allowed to get, list
+# and watch pods, namespaces, nodes and replicasets (see the k8sattributes
+# processor documentation).
+processors:
+  # Called k8s_attributes in recent Collector releases, which still accept
+  # this name.
+  k8sattributes:
+    # The spans come from the tracer's pod, not from the PHP pod, so the
+    # connection cannot tell the pod: match on what the tracer sends.
+    pod_association:
+      - sources:
+          - from: resource_attribute
+            name: k8s.pod.uid
+      - sources:
+          - from: resource_attribute
+            name: container.id
+    extract:
+      metadata:
+        - k8s.namespace.name
+        - k8s.pod.name
+        - k8s.deployment.name
+        - k8s.statefulset.name
+        - k8s.daemonset.name
+        - k8s.node.name
+        - k8s.container.name
+      labels:
+        - tag_name: app.kubernetes.io/name
+          key: app.kubernetes.io/name
+          from: pod
+      annotations:
+        - tag_name: resource.opentelemetry.io/service.name
+          key: resource.opentelemetry.io/service.name
+          from: pod
+
+  # service.name: the pod's annotation, else its app.kubernetes.io/name
+  # label, else its deployment, else what the tracer sent (-service-name).
+  transform/service-name:
+    trace_statements:
+      - context: resource
+        statements:
+          - set(attributes["service.name"], attributes["k8s.deployment.name"]) where attributes["k8s.deployment.name"] != nil
+          - set(attributes["service.name"], attributes["app.kubernetes.io/name"]) where attributes["app.kubernetes.io/name"] != nil
+          - set(attributes["service.name"], attributes["resource.opentelemetry.io/service.name"]) where attributes["resource.opentelemetry.io/service.name"] != nil
+
+service:
+  pipelines:
+    traces:
+      processors: [k8sattributes, transform/service-name, batch]

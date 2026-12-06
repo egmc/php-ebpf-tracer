@@ -59,3 +59,19 @@ func TestApplyEnv(t *testing.T) {
 		t.Error("an invalid value was accepted")
 	}
 }
+
+func TestIncludePathList(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	var paths commaList
+	fs.Var(&paths, "include-path", "")
+	args := []string{"-include-path", "/var/www/app/app, /var/www/app/routes/", "-include-path", "/srv/lib"}
+	if err := fs.Parse(args); err != nil {
+		t.Fatal(err)
+	}
+
+	prefixes := dirPrefixes(paths.stringList)
+	got := prefixes.String()
+	if want := "/var/www/app/app/,/var/www/app/routes/,/srv/lib/"; got != want {
+		t.Errorf("include paths = %q, want %q", got, want)
+	}
+}

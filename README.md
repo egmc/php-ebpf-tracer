@@ -226,7 +226,7 @@ gcx resources push -p examples/grafana
 | `-min-span` | `0` | これより短い関数スパンをバッファに積む前に捨てる (子は生存する祖先に付け替え)。捨てたスパンは `-max-spans` に数えない |
 | `-max-depth` | `32` (`-include-path` 指定時は `128`) | この深さより深い呼び出しはスパンにしない。深さは `-include-path` の対象外の呼び出しも含めて数える。カーネルが追跡できるのは 128 までで、それより大きくしても効果はない |
 | `-bpf-min-func` | `0` | カーネル側で短い関数スパンを捨てる。安価だが子スパンが root 直下に付け替わる |
-| `-include-path` | (なし = 全ファイル) | このディレクトリ以下のファイルで定義された関数だけをスパンにする。カーネル側で前方一致判定。複数指定可 (最大 8 件) |
+| `-include-path` | (なし = 全ファイル) | このディレクトリ以下のファイルで定義された関数だけをスパンにする。カーネル側で前方一致判定。カンマ区切りか複数指定 (最大 8 件) |
 | `-max-spans` | `5000` | 1 リクエストあたりのスパン数上限 |
 | `-export-queue-size` | `4 × -max-spans` (最低 2048) | OTLP エクスポータが送信待ちで抱えられるスパン数。溢れた分は SDK が捨てる |
 | `-trace-functions` | `true` | `false` にすると関数プローブを張らず、リクエストスパンだけにする |
@@ -260,6 +260,7 @@ gcx resources push -p examples/grafana
 php-ebpf-tracer \
   -include-path /var/www/app/app \
   -include-path /var/www/app/routes
+# 同じ指定: -include-path /var/www/app/app,/var/www/app/routes
 ```
 
 - 判定は関数を定義したファイルのパスに対する前方一致で、**カーネル内で**行います。
